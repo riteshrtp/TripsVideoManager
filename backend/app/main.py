@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
+import secrets
 import sqlite3
+import socket
 import subprocess
 import threading
 import time
@@ -18,9 +22,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import psutil
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from send2trash import send2trash
 
 DATA_DIR = Path.home() / ".trips-video-manager"
@@ -32,10 +37,32 @@ pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trip-worker")
 jobs: dict[str, dict[str, Any]] = {}
 scan_jobs: dict[str, dict[str, Any]] = {}
 cleanup_jobs: dict[str, dict[str, Any]] = {}
+connected_clients: dict[str, dict[str, Any]] = {}
+blocked_clients: set[str] = set()
+access_tokens: dict[str, float] = {}
+security_pin_hash: str | None = None
 cancel_flags: dict[str, threading.Event] = {}
 job_lock = threading.RLock()
+client_lock = threading.RLock()
 app = FastAPI(title="Trips Video Manager", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def reject_disconnected_devices(request: Request, call_next):
+    device_id = request.headers.get("x-dashboard-device-id", "")
+    with client_lock:
+        blocked = device_id in blocked_clients
+    if blocked:
+        return JSONResponse(status_code=403, content={"detail": "This device was disconnected from the dashboard."})
+    if request.url.path.startswith("/api/") and request.url.path not in {"/api/security/status", "/api/security/unlock"} and security_pin_hash:
+        token = request.headers.get("x-app-token", "")
+        with client_lock:
+            expiry = access_tokens.get(token, 0)
+            if not token or expiry < time.time():
+                access_tokens.pop(token, None)
+                return JSONResponse(status_code=401, content={"detail": "Enter the dashboard access PIN to continue."})
+    return await call_next(request)
 
 
 def db() -> sqlite3.Connection:
@@ -48,10 +75,54 @@ def init_db() -> None:
     with db() as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL, settings TEXT NOT NULL, result TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS trip_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, settings TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS job_state (id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS scan_state (id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS client_registry (device_id TEXT PRIMARY KEY, name TEXT NOT NULL, blocked INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("CREATE TABLE IF NOT EXISTS app_security (id INTEGER PRIMARY KEY CHECK(id=1), pin_hash TEXT NOT NULL)")
         conn.execute("INSERT OR IGNORE INTO settings(id,value) VALUES(1,?)", (json.dumps({"source": "", "destination": "", "workflow": "curate", "target": "main", "quality": "1080p", "openAfter": False}),))
 
 
 init_db()
+
+
+def persist_job(job_id: str) -> None:
+    state = jobs.get(job_id)
+    if not state:
+        return
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO job_state(id,state,updated_at) VALUES(?,?,?)", (job_id, json.dumps(state), datetime.now().astimezone().isoformat()))
+
+
+def persist_scan(scan_id: str) -> None:
+    state = scan_jobs.get(scan_id)
+    if not state or state.get("status") != "completed":
+        return
+    saved = {key: value for key, value in state.items() if key != "cancel"}
+    with db() as conn:
+        conn.execute("DELETE FROM scan_state")
+        conn.execute("INSERT INTO scan_state(id,state,updated_at) VALUES(?,?,?)", (scan_id, json.dumps(saved), datetime.now().astimezone().isoformat()))
+
+
+with db() as _conn:
+    _security_row = _conn.execute("SELECT pin_hash FROM app_security WHERE id=1").fetchone()
+    if _security_row:
+        security_pin_hash = _security_row["pin_hash"]
+    blocked_clients.update(row[0] for row in _conn.execute("SELECT device_id FROM client_registry WHERE blocked=1").fetchall())
+    for _row in _conn.execute("SELECT state FROM job_state").fetchall():
+        _state = json.loads(_row["state"])
+        if _state.get("status") in {"queued", "running", "cancelling"}:
+            _state["status"] = "interrupted"
+            _state["operation"] = "Interrupted by app restart"
+            _state.setdefault("progress", {})["stage"] = "interrupted"
+            _state["progress"]["stageLabel"] = "Paused after app restart; resume to continue safely"
+        jobs[_state["id"]] = _state
+        cancel_flags[_state["id"]] = threading.Event()
+    _scan_row = _conn.execute("SELECT id,state FROM scan_state ORDER BY updated_at DESC LIMIT 1").fetchone()
+    if _scan_row:
+        _scan_state = json.loads(_scan_row["state"])
+        _scan_state["cancel"] = threading.Event()
+        scan_jobs[_scan_row["id"]] = _scan_state
 
 
 class ScanRequest(BaseModel):
@@ -82,6 +153,55 @@ class SettingsRequest(BaseModel):
     target: Literal["main", "backup", "both"] = "main"
     quality: Literal["4k", "1080p", "original"] = "1080p"
     openAfter: bool = False
+
+
+class ClientHeartbeat(BaseModel):
+    deviceId: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+
+
+class ClientRename(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class SecurityPinRequest(BaseModel):
+    pin: str = Field(min_length=4, max_length=32)
+
+
+class TripProfileRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    settings: SettingsRequest
+
+
+def network_urls() -> list[dict[str, str]]:
+    addresses: list[dict[str, str]] = []
+    seen: set[str] = set()
+    try:
+        interfaces = psutil.net_if_addrs()
+    except Exception:
+        return addresses
+    for interface, entries in interfaces.items():
+        for entry in entries:
+            if entry.family != socket.AF_INET:
+                continue
+            try:
+                address = ipaddress.ip_address(entry.address)
+            except ValueError:
+                continue
+            if address.is_loopback or address.is_link_local or not address.is_private or entry.address in seen:
+                continue
+            seen.add(entry.address)
+            addresses.append({"interface": interface, "ip": entry.address, "url": f"http://{entry.address}:5173/"})
+    return addresses
+
+
+def active_clients() -> list[dict[str, Any]]:
+    now = time.time()
+    with client_lock:
+        for device_id, client in list(connected_clients.items()):
+            if now - client["lastSeen"] > 90:
+                connected_clients.pop(device_id, None)
+        return sorted((dict(client) for client in connected_clients.values()), key=lambda client: client["lastSeen"], reverse=True)
 
 
 def safe_directory(path: str, label: str) -> Path:
@@ -302,7 +422,7 @@ def scan_folder(source: str, destination: str, on_progress=None, cancelled=None)
                 warnings.append({"path": str(path), "name": path.name, "message": str(exc)})
         probe_elapsed = max(.1, time.monotonic() - probe_started)
         probe_rate = index / probe_elapsed
-        update(stage="probe", stageLabel="Checking video files", currentPath=str(path), filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=index, readableVideos=len(clips), unreadableVideos=unreadable_count, percent=round(index * 100 / len(candidates)) if candidates else 100, etaSeconds=round((len(candidates) - index) / probe_rate) if probe_rate else None)
+        update(stage="probe", stageLabel="Checking video files", currentPath=str(path), filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=index, readableVideos=len(clips), unreadableVideos=unreadable_count, percent=round(index * 100 / len(candidates)) if candidates else 100, etaSeconds=round((len(candidates) - index) / probe_rate) if probe_rate else None, currentFileEtaSeconds=max(1, round(probe_elapsed / index)))
     clips.sort(key=lambda c: (c["timestamp"], c["name"].casefold(), c["path"].casefold()))
     return {"source": str(src), "destination": str(dst), "clips": clips, "warnings": warnings, "unreadableCount": unreadable_count, "sourceSize": totals, "videoSize": total_video_bytes, "fileCount": discovered, "fileSignature": sorted(signature), "freeSpace": shutil.disk_usage(dst).free, "scannedAt": time.time()}
 
@@ -393,6 +513,8 @@ def scan_worker(scan_id: str, request: dict[str, Any]) -> None:
     state.update({"status": "running", "startedMonotonic": time.monotonic()})
 
     def progress(values: dict[str, Any]) -> None:
+        if state["cancel"].is_set():
+            values["stageLabel"] = "Cancelling after the current file check"
         state["progress"] = values
 
     try:
@@ -401,6 +523,7 @@ def scan_worker(scan_id: str, request: dict[str, Any]) -> None:
         summary = {**summarize_scan(data, plans, request["target"]), "target": request["target"]}
         state.update({"status": "completed", "result": {**data, "warnings": [], "plans": plans}, "summary": summary, "finishedAt": time.time()})
         state["progress"].update({"stage": "complete", "stageLabel": "Scan complete", "percent": 100, "elapsedSeconds": round(time.monotonic() - state["startedMonotonic"], 1)})
+        persist_scan(scan_id)
     except ScanCancelled:
         state.update({"status": "cancelled", "finishedAt": time.time()})
     except HTTPException as exc:
@@ -438,6 +561,7 @@ def ffmpeg_compile(clips: list[dict[str, Any]], output: Path, quality: str, temp
     for i, clip in enumerate(clips):
         if cancelled.is_set(): raise InterruptedError("Cancelled")
         temp = temp_dir / f"segment_{i:05d}.mp4"
+        clip_started = time.monotonic()
         vfilter = f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},setsar=1,format=yuv420p"
         has_audio = bool(clip.get("audioCodec"))
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", clip["path"]]
@@ -464,7 +588,9 @@ def ffmpeg_compile(clips: list[dict[str, Any]], output: Path, quality: str, temp
                         elapsed = max(.1, time.monotonic() - float(progress.get("encodeStartedMonotonic", time.monotonic())))
                         speed = overall_seconds / elapsed
                         remaining = max(0, float(progress.get("encodeVideoSecondsTotal", 0)) - overall_seconds)
-                        progress.update({"currentFile": clip["name"], "encodeCurrentPercent": round(last_seconds * 100 / max(.1, clip["duration"])), "encodeVideoSecondsDone": overall_seconds, "encodePercent": round(overall_seconds * 100 / max(.1, float(progress.get("encodeVideoSecondsTotal", 0)))), "etaSeconds": round(remaining / speed) if speed > 0 else None, "encodedBytes": completed_bytes + (temp.stat().st_size if temp.exists() else 0)})
+                        clip_elapsed = max(.1, time.monotonic() - clip_started)
+                        clip_speed = last_seconds / clip_elapsed
+                        progress.update({"currentFile": clip["name"], "currentFileEtaSeconds": round(max(0, float(clip["duration"]) - last_seconds) / clip_speed) if clip_speed > 0 else None, "encodeCurrentPercent": round(last_seconds * 100 / max(.1, clip["duration"])), "encodeVideoSecondsDone": overall_seconds, "encodePercent": round(overall_seconds * 100 / max(.1, float(progress.get("encodeVideoSecondsTotal", 0)))), "etaSeconds": round(remaining / speed) if speed > 0 else None, "encodedBytes": completed_bytes + (temp.stat().st_size if temp.exists() else 0)})
             return_code = process.wait()
             error_log.seek(0)
             error_text = error_log.read()
@@ -497,7 +623,7 @@ def copy_with_progress(clip: dict[str, Any], destination: Path, cancelled: threa
                 elapsed = max(.1, time.monotonic() - stage_started)
                 speed = total / elapsed
                 remaining = max(0, int(progress.get("copyBytesTotal", 0)) - total)
-                progress.update({"currentFile": clip["name"], "currentFileBytes": copied, "currentFileSize": clip["size"], "copyBytes": total, "copyPercent": round(total * 100 / max(1, int(progress.get("copyBytesTotal", 0)))), "copySpeedBytesPerSecond": int(speed), "etaSeconds": round(remaining / speed) if speed > 0 else None})
+                progress.update({"currentFile": clip["name"], "currentFileBytes": copied, "currentFileSize": clip["size"], "currentFileRemainingSeconds": round(max(0, clip["size"] - copied) / speed) if speed > 0 else None, "copyBytes": total, "copyPercent": round(total * 100 / max(1, int(progress.get("copyBytesTotal", 0)))), "copySpeedBytesPerSecond": int(speed), "etaSeconds": round(remaining / speed) if speed > 0 else None})
         shutil.copystat(clip["path"], partial)
         os.replace(partial, destination)
         progress.update({"filesCopied": int(progress.get("filesCopied", 0)) + 1, "currentFileBytes": clip["size"]})
@@ -519,7 +645,7 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
     copy_clips = [clips_by_id[cid] for p in request["plan"] for cid in p["clips"]] if should_copy else []
     encode_clips = [clips_by_id[cid] for p in request["plan"] for cid in p["clips"]] if should_encode else []
     progress = {"stage": "verify", "completed": 0, "setsCompleted": 0, "setsTotal": len(request["plan"]), "filesCopied": 0, "filesToCopy": len(copy_clips), "copyBytes": 0, "copyBytesTotal": sum(c["size"] for c in copy_clips), "copyPercent": 0, "encoded": 0, "encodeClipsCompleted": 0, "encodeClipsTotal": len(encode_clips), "encodeVideoSecondsDone": 0, "encodeVideoSecondsTotal": sum(c["duration"] for c in encode_clips), "encodePercent": 0, "encodeCurrentPercent": 0, "encodedBytes": 0, "failed": 0, "elapsedSeconds": 0, "etaSeconds": None, "currentFile": "", "currentSet": ""}
-    state.update({"status": "running", "startedAt": started, "startedMonotonic": run_started, "operation": "Verifying source files", "progress": progress})
+    state.update({"status": "cancelling" if cancel.is_set() else "running", "startedAt": started, "startedMonotonic": run_started, "operation": "Verifying source files", "progress": progress})
     outputs, errors = [], []
     output_count = 0
     error_count = 0
@@ -535,20 +661,42 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
         error_count += 1
         if len(errors) < 100:
             errors.append(error)
-    run_root = Path(request["destination"]).expanduser().resolve() / f"Trips_Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:6]}"
+    run_root = Path(request["runFolder"])
+    if run_root.exists():
+        for partial in run_root.rglob("*.partial-*"):
+            partial.unlink(missing_ok=True)
     try:
         state["progress"]["operation"] = "Verifying source files"
         current_signature = current_video_signature(request["source"], lambda values: state["progress"].update(values))
-        if current_signature != request["expectedSignature"]:
+        expected_signature = [tuple(item) for item in request["expectedSignature"]]
+        if current_signature != expected_signature:
             raise RuntimeError("Source files changed since the scan. Scan the folder again before starting.")
         state["progress"].update({"stage": "copy" if should_copy else "encode", "percent": 0, "verifyPercent": 100})
         copy_started = time.monotonic()
         encode_started = None
         for set_plan in request["plan"]:
             if cancel.is_set(): break
+            errors_before_set = error_count
             target = run_root / set_plan["channelFolder"] / set_plan["setName"]
-            target.mkdir(parents=True, exist_ok=False)
             group = [clips_by_id[x] for x in set_plan["clips"] if x in clips_by_id]
+            marker = target / ".trip-set-complete"
+            expected_outputs = (len(group) if should_copy else 0) + (1 if should_encode else 0)
+            existing_outputs = [item for item in target.iterdir() if item.is_file() and item != marker] if marker.exists() and target.exists() else []
+            if marker.exists() and len(existing_outputs) >= expected_outputs:
+                for completed_output in target.iterdir():
+                    if completed_output.is_file() and completed_output != marker:
+                        remember_output(str(completed_output))
+                state["progress"]["setsCompleted"] += 1
+                if should_copy:
+                    state["progress"]["filesCopied"] += len(group)
+                    state["progress"]["copyBytes"] += sum(clip["size"] for clip in group)
+                if should_encode:
+                    state["progress"]["encodeClipsCompleted"] += len(group)
+                    state["progress"]["encodeVideoSecondsDone"] += sum(clip["duration"] for clip in group)
+                persist_job(job_id)
+                continue
+            marker.unlink(missing_ok=True)
+            target.mkdir(parents=True, exist_ok=True)
             state["progress"]["currentSet"] = f"{set_plan['channelFolder']} · Set {set_plan['setNumber']} of {sum(p['channel'] == set_plan['channel'] for p in request['plan'])}"
             if should_copy:
                 state["progress"]["stage"] = "copy"
@@ -557,6 +705,12 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
                     try:
                         name = make_destination_name(clip)
                         dest = unique_path(target / name)
+                        already_copied = next((candidate for candidate in target.iterdir() if candidate.is_file() and ".partial-" not in candidate.name and candidate.stat().st_size == clip["size"] and candidate.stat().st_mtime_ns == Path(clip["path"]).stat().st_mtime_ns), None)
+                        if already_copied:
+                            remember_output(str(already_copied))
+                            state["progress"]["filesCopied"] += 1
+                            state["progress"]["copyBytes"] += clip["size"]
+                            continue
                         copy_with_progress(clip, dest, cancel, state["progress"], copy_started)
                         remember_output(str(dest))
                     except InterruptedError:
@@ -572,8 +726,8 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
                     state["progress"]["encodeStartedMonotonic"] = encode_started
                 output: Path | None = None
                 try:
-                    output = unique_path(target / f"{set_plan['setName']}.mp4")
-                    temp_dir = target / ".encoding"; temp_dir.mkdir()
+                    output = target / f"{set_plan['setName']}.mp4"
+                    temp_dir = target / ".encoding"; temp_dir.mkdir(exist_ok=True)
                     ffmpeg_compile(group, output, request["quality"], temp_dir, cancel, state["progress"])
                     shutil.rmtree(temp_dir, ignore_errors=True)
                     remember_output(str(output))
@@ -589,7 +743,13 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
             state["progress"]["completed"] += 1
             state["progress"]["setsCompleted"] += 1
             state["operation"] = f"Completed {set_plan['channelFolder']} / {set_plan['setName']}"
+            if not cancel.is_set() and error_count == errors_before_set:
+                marker.write_text("complete\n")
+            persist_job(job_id)
         status = "cancelled" if cancel.is_set() else "partial" if errors else "completed"
+        if status != "cancelled":
+            for marker_file in run_root.rglob(".trip-set-complete"):
+                marker_file.unlink(missing_ok=True)
         over_limit_count = 0
         over_limit_warnings = []
         for item in request["plan"]:
@@ -602,10 +762,12 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
         state["progress"].update({"stage": status, "etaSeconds": 0})
         with db() as conn:
             conn.execute("INSERT INTO runs(id,started_at,finished_at,status,settings,result) VALUES(?,?,?,?,?,?)", (job_id, started, state["finishedAt"], status, json.dumps(result["settings"]), json.dumps(result)))
+        persist_job(job_id)
     except Exception as exc:
         state.update({"status": "failed", "error": str(exc), "finishedAt": datetime.now().astimezone().isoformat(), "operation": "Run failed"})
         with db() as conn:
             conn.execute("INSERT OR REPLACE INTO runs(id,started_at,finished_at,status,settings,result) VALUES(?,?,?,?,?,?)", (job_id, started, state["finishedAt"], "failed", json.dumps({k: request.get(k) for k in ("source", "destination", "workflow", "target", "quality")}), json.dumps({"error": str(exc), "outputs": outputs, "errors": errors})))
+        persist_job(job_id)
     finally:
         state["progress"]["elapsedSeconds"] = round(time.monotonic() - run_started, 1)
 
@@ -653,7 +815,7 @@ def start_destination_cleanup(req: DestinationCleanupRequest):
     if not info["hasContent"]:
         raise HTTPException(400, "Destination is already empty")
     job_id = str(uuid.uuid4())
-    cleanup_jobs[job_id] = {"id": job_id, "status": "queued", "request": req.model_dump(), "progress": {"stage": "queued", "stageLabel": "Queued", "itemsTotal": info["entryCount"], "itemsDone": 0, "filesIndexed": 0, "bytesIndexed": 0, "bytesTotal": None, "bytesMoved": 0, "percent": None, "elapsedSeconds": 0}}
+    cleanup_jobs[job_id] = {"id": job_id, "status": "queued", "createdAt": time.time(), "request": req.model_dump(), "progress": {"stage": "queued", "stageLabel": "Queued", "itemsTotal": info["entryCount"], "itemsDone": 0, "filesIndexed": 0, "bytesIndexed": 0, "bytesTotal": None, "bytesMoved": 0, "percent": None, "elapsedSeconds": 0}}
     pool.submit(cleanup_worker, job_id, req.model_dump())
     return {"id": job_id, "status": "queued", "progress": cleanup_jobs[job_id]["progress"]}
 
@@ -711,7 +873,8 @@ def start_scan(req: ScanRequest):
         if previous.get("status") in {"completed", "failed"}:
             scan_jobs.pop(previous_id, None)
     scan_id = str(uuid.uuid4())
-    scan_jobs[scan_id] = {"id": scan_id, "status": "queued", "request": req.model_dump(), "cancel": threading.Event(), "progress": {"stage": "queued", "stageLabel": "Queued", "filesDiscovered": 0, "scannedBytes": 0, "videoCandidates": 0, "filesProbed": 0, "readableVideos": 0, "unreadableVideos": 0, "percent": None, "elapsedSeconds": 0}}
+    with db() as conn: conn.execute("DELETE FROM scan_state")
+    scan_jobs[scan_id] = {"id": scan_id, "status": "queued", "createdAt": time.time(), "request": req.model_dump(), "cancel": threading.Event(), "progress": {"stage": "queued", "stageLabel": "Queued", "filesDiscovered": 0, "scannedBytes": 0, "videoCandidates": 0, "filesProbed": 0, "readableVideos": 0, "unreadableVideos": 0, "percent": None, "elapsedSeconds": 0}}
     pool.submit(scan_worker, scan_id, req.model_dump())
     return {"id": scan_id, "status": "queued", "progress": scan_jobs[scan_id]["progress"]}
 
@@ -723,6 +886,7 @@ def cancel_scan(scan_id: str):
     if state["status"] in {"queued", "running"}:
         state["cancel"].set()
         state["status"] = "cancelling"
+        state["progress"]["stageLabel"] = "Cancelling after the current file check"
     return {"id": scan_id, "status": state["status"]}
 
 
@@ -753,34 +917,223 @@ def start_job(req: RunRequest):
     request["plan"] = scan_result["plans"]
     request["planSummary"] = scan_state["summary"]["planSummary"]
     request["expectedSignature"] = scan_result["fileSignature"]
+    request["runFolder"] = str(Path(req.destination).expanduser().resolve() / f"Trips_Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:6]}")
     with job_lock:
-        jobs[job_id] = {"id": job_id, "status": "queued", "operation": "Queued", "progress": {"stage": "queued", "setsCompleted": 0, "setsTotal": len(scan_result["plans"]), "filesCopied": 0, "filesToCopy": 0, "copyBytes": 0, "copyBytesTotal": 0, "encodeClipsCompleted": 0, "encodeClipsTotal": 0, "failed": 0, "elapsedSeconds": 0, "etaSeconds": None}, "logs": []}
+        jobs[job_id] = {"id": job_id, "status": "queued", "createdAt": time.time(), "operation": "Queued", "progress": {"stage": "queued", "setsCompleted": 0, "setsTotal": len(scan_result["plans"]), "filesCopied": 0, "filesToCopy": 0, "copyBytes": 0, "copyBytesTotal": 0, "encodeClipsCompleted": 0, "encodeClipsTotal": 0, "failed": 0, "elapsedSeconds": 0, "etaSeconds": None}, "logs": [], "request": request}
         cancel_flags[job_id] = threading.Event()
+    persist_job(job_id)
     pool.submit(run_worker, job_id, request)
-    return jobs[job_id]
+    return dashboard_job(jobs[job_id])
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
     if job_id not in jobs: raise HTTPException(404, "Run not found")
-    state = jobs[job_id]
-    response = {**state, "progress": dict(state["progress"])}
-    if state.get("status") in {"queued", "running"} and state.get("startedMonotonic"):
-        response["progress"]["elapsedSeconds"] = round(time.monotonic() - state["startedMonotonic"], 1)
-    return response
+    return dashboard_job(jobs[job_id])
 
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job(job_id: str):
     if job_id not in jobs: raise HTTPException(404, "Run not found")
     cancel_flags[job_id].set()
+    if jobs[job_id]["status"] in {"queued", "running"}:
+        jobs[job_id]["status"] = "cancelling"
+        jobs[job_id]["progress"]["cancelRequestedAt"] = time.time()
+        persist_job(job_id)
     return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: str):
+    state = jobs.get(job_id)
+    if not state or state.get("status") != "interrupted":
+        raise HTTPException(409, "Only interrupted runs can be resumed")
+    state.update({"status": "queued", "operation": "Preparing to resume", "progress": {**state.get("progress", {}), "stage": "queued", "stageLabel": "Resuming from completed files and sets"}})
+    cancel_flags[job_id] = threading.Event()
+    persist_job(job_id)
+    pool.submit(run_worker, job_id, state["request"])
+    return dashboard_job(state)
 
 
 @app.get("/api/history")
 def history():
     with db() as conn: rows = conn.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 100").fetchall()
     return [{"id": r["id"], "startedAt": r["started_at"], "finishedAt": r["finished_at"], "status": r["status"], "settings": json.loads(r["settings"]), "result": json.loads(r["result"])} for r in rows]
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    with db() as conn:
+        rows = conn.execute("SELECT id,name,settings,updated_at FROM trip_profiles ORDER BY name COLLATE NOCASE").fetchall()
+    return [{"id": row["id"], "name": row["name"], "settings": json.loads(row["settings"]), "updatedAt": row["updated_at"]} for row in rows]
+
+
+@app.post("/api/profiles")
+def save_profile(req: TripProfileRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(400, "Profile name is required")
+    profile_id = str(uuid.uuid4())
+    updated_at = datetime.now().astimezone().isoformat()
+    with db() as conn:
+        conn.execute("INSERT INTO trip_profiles(id,name,settings,updated_at) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET settings=excluded.settings,updated_at=excluded.updated_at", (profile_id, name, req.settings.model_dump_json(), updated_at))
+        row = conn.execute("SELECT id,name,settings,updated_at FROM trip_profiles WHERE name=?", (name,)).fetchone()
+    return {"id": row["id"], "name": row["name"], "settings": json.loads(row["settings"]), "updatedAt": row["updated_at"]}
+
+
+@app.delete("/api/profiles/{profile_id}")
+def delete_profile(profile_id: str):
+    with db() as conn:
+        cursor = conn.execute("DELETE FROM trip_profiles WHERE id=?", (profile_id,))
+    if not cursor.rowcount:
+        raise HTTPException(404, "Trip profile not found")
+    return {"ok": True}
+
+
+@app.post("/api/clients/heartbeat")
+def client_heartbeat(req: ClientHeartbeat, request: Request):
+    client_ip = request.headers.get("x-client-ip") or (request.client.host if request.client else "unknown")
+    try:
+        parsed_ip = ipaddress.ip_address(client_ip)
+        if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped:
+            client_ip = str(parsed_ip.ipv4_mapped)
+    except ValueError:
+        client_ip = "unknown"
+    now = time.time()
+    with db() as conn:
+        registered = conn.execute("SELECT name,blocked FROM client_registry WHERE device_id=?", (req.deviceId,)).fetchone()
+    if req.deviceId in blocked_clients or (registered and registered["blocked"]):
+        raise HTTPException(403, "This device was disconnected from the dashboard")
+    name = registered["name"] if registered else req.name
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO client_registry(device_id,name,blocked) VALUES(?,?,0)", (req.deviceId, req.name))
+    with client_lock:
+        connected_clients[req.deviceId] = {"deviceId": req.deviceId, "name": name, "ip": client_ip, "lastSeen": now}
+    return active_clients()
+
+
+def hash_access_pin(pin: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, 240_000)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def valid_access_pin(pin: str) -> bool:
+    if not security_pin_hash:
+        return False
+    salt_hex, digest_hex = security_pin_hash.split("$", 1)
+    calculated = hash_access_pin(pin, bytes.fromhex(salt_hex)).split("$", 1)[1]
+    return secrets.compare_digest(calculated, digest_hex)
+
+
+def new_access_token() -> str:
+    token = secrets.token_urlsafe(32)
+    with client_lock:
+        access_tokens[token] = time.time() + 30 * 24 * 3600
+    return token
+
+
+@app.get("/api/security/status")
+def security_status():
+    return {"pinEnabled": bool(security_pin_hash)}
+
+
+@app.post("/api/security/unlock")
+def security_unlock(req: SecurityPinRequest):
+    if not valid_access_pin(req.pin):
+        raise HTTPException(401, "Incorrect access PIN")
+    return {"token": new_access_token()}
+
+
+@app.post("/api/security/set-pin")
+def set_access_pin(req: SecurityPinRequest, request: Request):
+    global security_pin_hash
+    if not req.pin.isdigit():
+        raise HTTPException(400, "Use digits only for the access PIN")
+    client_ip = request.headers.get("x-client-ip", "")
+    if not security_pin_hash and client_ip not in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}:
+        raise HTTPException(403, "Enable the first access PIN from the host computer")
+    security_pin_hash = hash_access_pin(req.pin)
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO app_security(id,pin_hash) VALUES(1,?)", (security_pin_hash,))
+    return {"pinEnabled": True, "token": new_access_token()}
+
+
+@app.post("/api/security/clear")
+def clear_access_pin():
+    global security_pin_hash
+    security_pin_hash = None
+    with db() as conn:
+        conn.execute("DELETE FROM app_security WHERE id=1")
+    with client_lock:
+        access_tokens.clear()
+    return {"pinEnabled": False}
+
+
+@app.get("/api/clients/blocked")
+def list_blocked_clients():
+    with db() as conn:
+        rows = conn.execute("SELECT device_id,name FROM client_registry WHERE blocked=1 ORDER BY name").fetchall()
+    return [{"deviceId": row["device_id"], "name": row["name"]} for row in rows]
+
+
+@app.patch("/api/clients/{device_id}")
+def rename_client(device_id: str, req: ClientRename):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(400, "Device name is required")
+    with db() as conn:
+        conn.execute("INSERT INTO client_registry(device_id,name,blocked) VALUES(?,?,0) ON CONFLICT(device_id) DO UPDATE SET name=excluded.name", (device_id, name))
+    with client_lock:
+        if device_id in connected_clients:
+            connected_clients[device_id]["name"] = name
+    return {"ok": True}
+
+
+@app.post("/api/clients/{device_id}/disconnect")
+def disconnect_client(device_id: str):
+    with db() as conn:
+        conn.execute("INSERT INTO client_registry(device_id,name,blocked) VALUES(?,?,1) ON CONFLICT(device_id) DO UPDATE SET blocked=1", (device_id, connected_clients.get(device_id, {}).get("name", "Disconnected device")))
+    with client_lock:
+        blocked_clients.add(device_id)
+        connected_clients.pop(device_id, None)
+    return {"ok": True}
+
+
+@app.post("/api/clients/{device_id}/reconnect")
+def reconnect_client(device_id: str):
+    with db() as conn:
+        conn.execute("UPDATE client_registry SET blocked=0 WHERE device_id=?", (device_id,))
+    with client_lock:
+        blocked_clients.discard(device_id)
+    return {"ok": True}
+
+
+def dashboard_job(state: dict[str, Any]) -> dict[str, Any]:
+    progress = dict(state.get("progress", {}))
+    if state.get("status") in {"queued", "running"} and state.get("startedMonotonic"):
+        progress["elapsedSeconds"] = round(time.monotonic() - state["startedMonotonic"], 1)
+    return {key: state[key] for key in ("id", "status", "operation", "result", "error") if key in state} | {"progress": progress}
+
+
+def dashboard_scan(state: dict[str, Any]) -> dict[str, Any]:
+    request = state.get("request", {})
+    return {"id": state["id"], "status": state["status"], "source": request.get("source"), "destination": request.get("destination"), "target": request.get("target"), "progress": dict(state.get("progress", {})), "summary": state.get("summary"), "error": state.get("error")}
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE id=1").fetchone()
+        history_rows = conn.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 100").fetchall()
+    history_data = [{"id": r["id"], "startedAt": r["started_at"], "finishedAt": r["finished_at"], "status": r["status"], "settings": json.loads(r["settings"]), "result": json.loads(r["result"])} for r in history_rows]
+    scan_state = max(list(scan_jobs.values()), key=lambda item: item.get("createdAt", 0), default=None)
+    with job_lock:
+        job_state = max(jobs.values(), key=lambda item: item.get("createdAt", 0), default=None)
+        job_data = dashboard_job(job_state) if job_state else None
+    cleanup_state = max(list(cleanup_jobs.values()), key=lambda item: item.get("createdAt", 0), default=None)
+    cleanup_data = ({"id": cleanup_state["id"], "status": cleanup_state["status"], "progress": dict(cleanup_state.get("progress", {})), "result": cleanup_state.get("result"), "error": cleanup_state.get("error")} if cleanup_state else None)
+    return {"settings": json.loads(row[0]), "history": history_data, "health": health(), "scan": dashboard_scan(scan_state) if scan_state else None, "job": job_data, "cleanup": cleanup_data, "networkUrls": network_urls(), "profiles": list_profiles(), "blockedClients": list_blocked_clients()}
 
 
 @app.get("/api/settings")

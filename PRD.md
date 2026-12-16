@@ -57,7 +57,7 @@ The primary user is a creator who returns from a trip with footage in one folder
 - Prevent the destination from being the source itself or a subfolder of the source, to avoid rescanning outputs or accidental recursive copying.
 - Also reject a destination that is an ancestor of the source. Source and destination must be separate, non-nested folders for scans and destination cleanup.
 - When the selected destination is non-empty, offer Archive, Clear (move to system Trash), or Keep before proceeding. Archive creates `Archived_YYYY-MM-DD_HH-mm-ss` inside the destination and moves its existing top-level items there; Clear moves those items to the system Trash.
-- Show cleanup indexing and move progress, including item count, recursively indexed file count, bytes measured/moved, elapsed time, current path, and move percentage. Continue to the source scan after successful Archive or Clear, or after the user chooses Keep.
+- Show cleanup indexing and move progress, including item count, recursively indexed file count, bytes measured/moved, elapsed time, current path, and move percentage. After Archive, Clear, or Keep, wait for the user to press Scan folders; folder selection and cleanup never start scans automatically.
 - Source files are read-only from the app's perspective.
 
 ### 5.2 Video discovery and metadata
@@ -161,14 +161,14 @@ Keep individual file/set previews hidden during normal use. Show only exceptions
 ### 5.9 Progress, errors, and run history
 
 - Long-running scans, copies, and encodes execute as background jobs.
-- Keep the active scan ID in browser local storage so refreshes, closed tabs, and browser restarts reconnect to the scan while the local API process remains running; provide a visible scan cancellation action.
+- Persist completed scan snapshots locally. Active scans reconnect after browser refresh while the API remains running; processing runs interrupted by an app restart can be resumed after source verification.
 - Show stage-level progress and per-file status, including queued, processing, completed, skipped, and failed.
 - Provide a readable activity log and actionable error messages.
-- Support cancellation. Stop safely at a file/clip boundary where possible and preserve completed output with the run marked cancelled/partial.
+- Support cancellation with a visible Cancelling state, current file, and estimated wait to the next safe stop when progress data allows. Preserve completed output with the run marked cancelled.
 - Record run history locally, including settings, source/destination, timestamps, outputs, warnings, and failures.
 - Avoid overwriting existing files. Offer safe behavior: create a unique run subfolder or prompt the user to choose skip/rename/replace. Default to a unique run subfolder.
 - Provide a way to open the output location from a completed run.
-- Resume for processing runs remains a later enhancement unless implementation can guarantee integrity and avoid duplicate/corrupt outputs. Scan reconnection across browser sessions is supported while the local API process remains running.
+- Resume interrupted processing runs after verifying the source signature. Reuse completed sets and intact copied files; rebuild any unfinished encoded set. Never resume a user-cancelled run automatically.
 
 ### 5.10 Settings
 
@@ -179,8 +179,10 @@ Persist locally:
 - Filename and set naming preferences if exposed.
 - Monitoring refresh interval.
 - Whether to open the output folder after completion.
+- Named trip profiles for folders and workflow choices.
 
 Settings should be editable and have sensible defaults. Do not store credentials because no external service integration is required.
+- LAN access may be protected with an optional PIN. Show active browser devices with their detected platform/browser and IP; allow renaming, disconnecting, and reconnecting them.
 
 ### 5.11 Existing destination contents
 
@@ -190,7 +192,7 @@ Settings should be editable and have sensible defaults. Do not store credentials
 - Clear sends each existing top-level item to the operating system Trash using a recoverable trash operation.
 - Before either mutation, validate again that source and destination are separate and not nested. Never move or trash source footage.
 - Run recursive indexing and item moves in a background job. Show indeterminate progress while indexing and determinate per-item progress while moving, with file count, bytes indexed/moved, elapsed time, current path, and errors.
-- After a fully successful Archive or Clear, start the source scan automatically. If cleanup has errors, report them and wait for the user to continue manually.
+- After a fully successful Archive or Clear, report completion and wait for the user to start a scan explicitly. If cleanup has errors, report them and wait for the user to continue manually.
 
 ## 6. Recommended architecture
 
@@ -258,7 +260,7 @@ A pure hosted web app is not recommended for the first release because browser a
 15. Source files remain unchanged throughout every workflow.
 16. A non-empty destination prompts for Archive, Clear (to system Trash), or Keep before the source scan proceeds.
 17. Archive creates a timestamped child folder and moves all existing destination items into it; cleanup progress reports indexing and movement.
-18. Cleanup is blocked when source and destination paths overlap in either direction, and successful cleanup proceeds automatically to source scanning.
+18. Cleanup is blocked when source and destination paths overlap in either direction; the user starts source scanning explicitly after cleanup.
 
 ## 10. Open implementation decisions
 
