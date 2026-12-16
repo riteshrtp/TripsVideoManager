@@ -1,0 +1,53 @@
+# Trips Video Manager
+
+Local-first desktop browser app for sorting and compiling trip footage. The React dashboard talks to a Python service on `127.0.0.1`; scanning, copying, FFmpeg encoding, SQLite history, and system metrics all stay on the computer.
+
+## Requirements
+
+- Python 3.10+
+- Node.js 20+
+- FFmpeg and FFprobe available on `PATH`
+
+On macOS, install FFmpeg with `brew install ffmpeg`. On other systems install an FFmpeg build and ensure both `ffmpeg` and `ffprobe` resolve from a terminal.
+
+## Start
+
+Run `./start.sh`. The script creates the Python virtual environment, installs the API dependencies and frontend packages on first launch, starts the local API and Vite dashboard, and opens `http://127.0.0.1:5173`.
+
+For development in separate terminals:
+
+```sh
+cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cd frontend && npm install
+cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+cd frontend && npm run dev
+```
+
+Settings and run history are stored in `~/.trips-video-manager/trips.db`.
+
+## Workflows
+
+- **Curate files:** copies clips into channel and set folders, with camera or fallback timestamps in output names.
+- **Compile videos:** encodes a single MP4 per set, retaining source footage unchanged.
+- **Curate + compile:** does both in each set folder.
+
+Main sets target 20 minutes; Backup sets target 9 hours. Planning is independent when both are selected. Files sort by container capture metadata, then a recognizable date in the filename, then filesystem creation time. Each scan reports unreadable files. Every run writes into a new `Trips_Run_<timestamp>_<id>` directory to prevent accidental replacement.
+
+Compilation normalizes each clip to a 16:9 canvas using fit and black padding, then joins normalized H.264/AAC segments into an MP4. 1080p uses an 8 Mbps SDR reference bitrate; 4K uses 40 Mbps. These follow [YouTube's current upload encoding recommendations](https://support.google.com/youtube/answer/1722171) for standard frame-rate SDR footage. Higher frame rates and HDR footage can benefit from different settings; this app currently uses SDR-oriented output.
+
+## API
+
+The FastAPI service exposes interactive docs at `http://127.0.0.1:8000/docs` and health status at `/api/health`. It only binds to loopback by default.
+
+## Safety and limitations
+
+The app does not upload to YouTube or alter source clips. Cancellation takes effect between file encodes/copies. Compilation re-encodes every segment and can take substantial time and disk space, particularly at 4K. A codec/decode error is recorded against its set and the run continues where safe. Original quality chooses the largest source dimensions in a set up to 4K and avoids upscaling dimensions beyond the chosen canvas. Interlaced footage is not guaranteed to be perfectly deinterlaced; advanced HDR preservation and resume are outside this first release.
+
+## Project layout
+
+```text
+backend/app/main.py   FastAPI API, scan planner, background jobs, FFmpeg, SQLite
+frontend/src/         React + TypeScript + Material UI dashboard
+PRD.md                Product requirements
+start.sh              Local launcher
+```
