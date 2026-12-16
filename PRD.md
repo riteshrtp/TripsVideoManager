@@ -1,6 +1,6 @@
 # Trips Video Manager — Product Requirements Document
 
-**Status:** Draft for implementation  
+**Status:** Implemented first release; maintained as product specification
 **Product type:** Local-first web application  
 **Audience:** Codex or a developer implementing the application  
 **Date:** 2026-12-16
@@ -55,6 +55,9 @@ The primary user is a creator who returns from a trip with footage in one folder
 - Create output set folders inside the relevant channel folder.
 - Validate that source and destination are accessible and that the destination has sufficient free space for the planned work where an estimate is possible.
 - Prevent the destination from being the source itself or a subfolder of the source, to avoid rescanning outputs or accidental recursive copying.
+- Also reject a destination that is an ancestor of the source. Source and destination must be separate, non-nested folders for scans and destination cleanup.
+- When the selected destination is non-empty, offer Archive, Clear (move to system Trash), or Keep before proceeding. Archive creates `Archived_YYYY-MM-DD_HH-mm-ss` inside the destination and moves its existing top-level items there; Clear moves those items to the system Trash.
+- Show cleanup indexing and move progress, including item count, recursively indexed file count, bytes measured/moved, elapsed time, current path, and move percentage. Continue to the source scan after successful Archive or Clear, or after the user chooses Keep.
 - Source files are read-only from the app's perspective.
 
 ### 5.2 Video discovery and metadata
@@ -137,23 +140,23 @@ The dashboard should use a clean, responsive Material UI design and show:
 - RAM usage (used/total and percentage), refreshed periodically.
 - Selected source path and recursively calculated total size.
 - Selected destination path and available free space on its drive.
-- Scan/run state and progress (files scanned, copied, encoded, completed, failed).
+- Scan, destination-cleanup, and run state and progress (files scanned, copied, encoded, completed, failed, and bytes moved during cleanup).
 - Current operation and elapsed time.
 - Warnings for low destination space, over-limit individual clips, and unreadable videos.
 
-Metrics should refresh periodically (target 1–2 seconds) while the app is open. Folder size scanning can be expensive; calculate asynchronously, show progress or “calculating,” and allow refresh. Do not freeze the interface during scans or media jobs.
+Metrics should refresh periodically (target 1–2 seconds) while the app is open. Folder size scanning can be expensive; calculate asynchronously, show progress or “calculating,” and allow refresh. Destination selection must only inspect immediate children; recursively index destination contents only after the user chooses Archive or Clear. Do not freeze the interface during scans or media jobs.
 
 ### 5.8 Preview and confirmation
 
-Before starting a run, show a review screen with:
+Before starting a run, show a statistics-first review screen with:
 
-- Input files, original names, selected timestamp and its source, duration, resolution, and any warning.
-- Planned set assignments and total duration for each set.
-- Output folder and filenames.
+- Aggregate input file/video counts, source and video bytes, total runtime, formats/resolutions, and estimated output size.
+- Planned set counts and total duration for each selected channel.
+- Output folder pattern.
 - Chosen channels, workflow, and compile quality.
 - Space estimates and relevant warnings.
 
-Require an explicit start action after preview. If the plan changes because files changed between scan and execution, pause and ask the user to rescan or accept an updated plan.
+Keep individual file/set previews hidden during normal use. Show only exceptions (such as unreadable or over-limit clips) when the scan finds them. Require an explicit start action after summary review. If the plan changes because files changed between scan and execution, ask the user to rescan.
 
 ### 5.9 Progress, errors, and run history
 
@@ -177,6 +180,16 @@ Persist locally:
 - Whether to open the output folder after completion.
 
 Settings should be editable and have sensible defaults. Do not store credentials because no external service integration is required.
+
+### 5.11 Existing destination contents
+
+- On destination selection or path change, check only whether the folder has immediate children and count them. Do not recursively enumerate a large destination before the user chooses what to do.
+- If the destination is non-empty, present three explicit choices: **Archive existing contents**, **Clear (move to Trash)**, or **Keep existing folder and continue**.
+- Archive creates a unique `Archived_YYYY-MM-DD_HH-mm-ss` directory inside the destination and moves every existing top-level item into it. Resolve timestamp collisions with a suffix.
+- Clear sends each existing top-level item to the operating system Trash using a recoverable trash operation.
+- Before either mutation, validate again that source and destination are separate and not nested. Never move or trash source footage.
+- Run recursive indexing and item moves in a background job. Show indeterminate progress while indexing and determinate per-item progress while moving, with file count, bytes indexed/moved, elapsed time, current path, and errors.
+- After a fully successful Archive or Clear, start the source scan automatically. If cleanup has errors, report them and wait for the user to continue manually.
 
 ## 6. Recommended architecture
 
@@ -242,6 +255,9 @@ A pure hosted web app is not recommended for the first release because browser a
 13. Dashboard displays live CPU, RAM, source size, destination free space, and job progress.
 14. User can preview the plan before execution and see run completion/failure details.
 15. Source files remain unchanged throughout every workflow.
+16. A non-empty destination prompts for Archive, Clear (to system Trash), or Keep before the source scan proceeds.
+17. Archive creates a timestamped child folder and moves all existing destination items into it; cleanup progress reports indexing and movement.
+18. Cleanup is blocked when source and destination paths overlap in either direction, and successful cleanup proceeds automatically to source scanning.
 
 ## 10. Open implementation decisions
 

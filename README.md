@@ -33,6 +33,8 @@ Settings and run history are stored in `~/.trips-video-manager/trips.db`.
 
 Main sets target 20 minutes; Backup sets target 9 hours. Planning is independent when both are selected. Files sort by container capture metadata, then filesystem creation time, then a recognizable date in the filename. Scans run in the background and show indexing/probe progress, elapsed time, remaining-time estimates, file counts, and bytes indexed. The completed dashboard shows trip statistics and plan totals; it only lists individual files when the scan finds unreadable or over-limit exceptions. Each run writes into a new `Trips_Run_<timestamp>_<id>` directory to prevent accidental replacement.
 
+When you select a destination that already contains items, the app asks whether to archive them, move them to the system Trash, or keep them. Archive creates an `Archived_YYYY-MM-DD_HH-mm-ss` folder inside the destination and moves existing top-level items into it. Cleanup indexes file counts and bytes in the background and shows progress. Once archive or clear finishes successfully, the source scan starts automatically. The destination cannot be the source folder, inside it, or an ancestor of it; this prevents cleanup from touching source footage.
+
 During processing, separate progress bars show set completion, copied bytes/files and transfer speed, and encoded clips/media time and output bytes. Elapsed time and estimated remaining time update while the job runs.
 
 Compilation normalizes each clip to a 16:9 canvas using fit and black padding, then joins normalized H.264/AAC segments into an MP4. 1080p uses an 8 Mbps SDR reference bitrate; 4K uses 40 Mbps. These follow [YouTube's current upload encoding recommendations](https://support.google.com/youtube/answer/1722171) for standard frame-rate SDR footage. Higher frame rates and HDR footage can benefit from different settings; this app currently uses SDR-oriented output.
@@ -48,8 +50,24 @@ The app does not upload to YouTube or alter source clips. Cancellation takes eff
 ## Project layout
 
 ```text
-backend/app/main.py   FastAPI API, scan planner, background jobs, FFmpeg, SQLite
-frontend/src/         React + TypeScript + Material UI dashboard
-PRD.md                Product requirements
-start.sh              Local launcher
+.
+├── backend/
+│   ├── app/
+│   │   ├── __init__.py
+│   │   └── main.py             FastAPI API, scan planner, background jobs, FFmpeg, SQLite
+│   └── requirements.txt        Python dependencies
+├── frontend/
+│   ├── src/
+│   │   ├── App.tsx             React + TypeScript dashboard and progress UI
+│   │   ├── main.tsx            Frontend entry point
+│   │   └── styles.css          Dashboard styles
+│   ├── index.html
+│   ├── package.json
+│   ├── package-lock.json
+│   └── vite.config.ts          Vite dev server and local API proxy
+├── start.sh                    Local launcher
+├── README.md                   Setup and user guide
+├── DEVELOPMENT.md              Developer workflow and local data notes
+├── ARCHITECTURE.md             Runtime, data flow, and safety boundaries
+└── PRD.md                      Product requirements and acceptance criteria
 ```
