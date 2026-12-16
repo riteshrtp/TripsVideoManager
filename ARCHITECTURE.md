@@ -7,7 +7,7 @@ The Vite development server serves the React/TypeScript UI on port 5173 and prox
 ## Data flow
 
 1. Selecting a destination triggers a shallow top-level check. If it is non-empty, the UI offers Archive, Clear (move to Trash), or Keep. For cleanup, a background worker recursively measures files and bytes, then archives each top-level item into a timestamped folder or sends it to the operating system Trash. Progress is polled by job ID. Cleanup rechecks that source and destination are separate before mutation.
-2. A background source scan recursively indexes files, reports discovery progress, probes candidates using FFprobe, resolves capture ordering, calculates source size and destination free space, and creates per-channel plans. The API returns aggregate statistics and capped exception details rather than sending the full clip catalog to the browser.
+2. A background source scan recursively indexes files, reports discovery progress, probes candidates using FFprobe, resolves capture ordering, calculates source size and destination free space, and creates per-channel plans. The API returns aggregate statistics and capped exception details rather than sending the full clip catalog to the browser. The browser keeps the active scan ID in session storage and reconnects after a page refresh in the same tab. A cancel endpoint sets a flag checked during discovery and between probes.
 3. The review confirms aggregate statistics, warnings, workflow, channel and quality. Clip and set lists stay hidden during normal use.
 4. The job endpoint queues an isolated run directory. A background file signature pass checks that candidate files have not changed since the scan.
 5. Curate copies are collision-safe, chunked for live byte and speed progress, and retain file metadata. Compilation normalizes each clip into a temporary H.264/AAC segment while FFmpeg progress reports per-clip status and encoded media time, then stream-copies segments into a compatible MP4.
@@ -16,8 +16,8 @@ The Vite development server serves the React/TypeScript UI on port 5173 and prox
 ## Safety boundaries
 
 - API binds only to `127.0.0.1`.
-- Source and destination must be separate, non-nested folders. This is enforced for scans and again before destination cleanup.
-- Destination cleanup is explicit. Archive moves existing destination items into a timestamped child folder; Clear uses the operating system Trash. Neither action is allowed when the source/destination relationship is unsafe.
+- Source and destination must be separate, non-nested folders. This is enforced for scans, before destination cleanup, and before each cleanup item is moved.
+- Destination cleanup is explicit and handles only the destination's immediate children. Archive moves those items into a timestamped child folder; Clear uses the operating system Trash. Each item's resolved path is checked to prevent cleanup from operating on the source or an ancestor of it, including through symlinks.
 - App media operations only read source files.
 - Each output run receives a new unique directory.
 - Output filenames never replace an existing file.
@@ -28,6 +28,6 @@ The Vite development server serves the React/TypeScript UI on port 5173 and prox
 
 ## Deliberate first-release limits
 
-The native folder picker depends on a local desktop session; path entry remains available if it is not. The API currently keeps scan, cleanup, and run job state in memory, while completed run history and settings are durable. Cancellation is checked at clip boundaries. A failed compilation is reported as partial without hiding successful copies or other sets. Destination cleanup reports per-item failures and does not automatically start the source scan unless cleanup completes fully.
+The native folder picker depends on a local desktop session; path entry remains available if it is not. The API currently keeps scan, cleanup, and run job state in memory, while completed run history and settings are durable. A page refresh can reconnect to a scan only while the API process remains running. Scan cancellation is checked during discovery and between probes; processing cancellation is checked at clip boundaries. A failed compilation is reported as partial without hiding successful copies or other sets. Destination cleanup reports per-item failures and does not automatically start the source scan unless cleanup completes fully.
 
 Core backend checks live in `backend/tests/test_core.py` and run with `python -m unittest discover -s backend/tests -v` from the repository root using the project environment.

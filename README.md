@@ -33,7 +33,9 @@ Settings and run history are stored in `~/.trips-video-manager/trips.db`.
 
 Main sets target 20 minutes; Backup sets target 9 hours. Planning is independent when both are selected. Files sort by container capture metadata, then filesystem creation time, then a recognizable date in the filename. Scans run in the background and show indexing/probe progress, elapsed time, remaining-time estimates, file counts, and bytes indexed. The completed dashboard shows trip statistics and plan totals; it only lists individual files when the scan finds unreadable or over-limit exceptions. Each run writes into a new `Trips_Run_<timestamp>_<id>` directory to prevent accidental replacement.
 
-When you select a destination that already contains items, the app asks whether to archive them, move them to the system Trash, or keep them. Archive creates an `Archived_YYYY-MM-DD_HH-mm-ss` folder inside the destination and moves existing top-level items into it. Cleanup indexes file counts and bytes in the background and shows progress. Once archive or clear finishes successfully, the source scan starts automatically. The destination cannot be the source folder, inside it, or an ancestor of it; this prevents cleanup from touching source footage.
+An in-progress scan reconnects after refreshing the page in the same browser tab, and can be stopped from the scan progress panel. This works while the local API process remains running; restarting the API clears in-memory scan state.
+
+When you select a destination that already contains items, the app asks whether to archive them, move them to the system Trash, or keep them. Archive creates an `Archived_YYYY-MM-DD_HH-mm-ss` folder inside the destination and moves existing top-level items into it. Cleanup indexes file counts and bytes in the background and shows progress. Once archive or clear finishes successfully, the source scan starts automatically. The destination cannot be the source folder, inside it, or an ancestor of it. Before each item is moved, its resolved path is checked against the source; overlapping items are skipped. Cleanup operates on destination entries only and does not modify source footage.
 
 During processing, separate progress bars show set completion, copied bytes/files and transfer speed, and encoded clips/media time and output bytes. Elapsed time and estimated remaining time update while the job runs.
 
@@ -53,7 +55,7 @@ cd frontend && npm run build
 
 ## Safety and limitations
 
-The app does not upload to YouTube or alter source clips. Cancellation takes effect between file encodes/copies. Compilation re-encodes every segment and can take substantial time and disk space, particularly at 4K. A codec/decode error is recorded against its set and the run continues where safe. Original quality chooses the largest source dimensions in a set up to 4K and avoids upscaling dimensions beyond the chosen canvas. Interlaced footage is not guaranteed to be perfectly deinterlaced; advanced HDR preservation and resume are outside this first release.
+The app does not upload to YouTube or alter source clips. Scan cancellation takes effect during discovery and between video probes; processing cancellation takes effect between file encodes/copies. Compilation re-encodes every segment and can take substantial time and disk space, particularly at 4K. A codec/decode error is recorded against its set and the run continues where safe. Original quality chooses the largest source dimensions in a set up to 4K and avoids upscaling dimensions beyond the chosen canvas. Interlaced footage is not guaranteed to be perfectly deinterlaced; advanced HDR preservation and processing-run resume are outside this first release.
 
 ## Project layout
 

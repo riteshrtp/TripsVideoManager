@@ -108,6 +108,14 @@ def inspect_destination(path: str, source: str = "") -> dict[str, Any]:
     return {"path": str(dst), "hasContent": count > 0, "entryCount": count, "canCleanup": can_cleanup, "safetyMessage": safety_message}
 
 
+def ensure_source_separate(source: str, destination: Path) -> Path:
+    src = safe_directory(source, "Source")
+    dst = safe_directory(str(destination), "Destination")
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise RuntimeError("Source and destination folders must be separate and not nested")
+    return src
+
+
 def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
     state = cleanup_jobs[job_id]
     started = time.monotonic()
@@ -157,6 +165,10 @@ def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
         for item in items:
             state["progress"].update(currentPath=str(item))
             try:
+                src = ensure_source_separate(request.get("source", ""), dst)
+                item_target = item.resolve()
+                if item_target == src or src in item_target.parents or item_target in src.parents:
+                    raise RuntimeError("Cleanup item points into the source folder; it was skipped")
                 if request["mode"] == "archive": shutil.move(str(item), str(Path(archive_path) / item.name))
                 else: send2trash(str(item))
                 moved_bytes += sizes.get(str(item), 0)
@@ -221,7 +233,7 @@ def probe(path: Path) -> dict[str, Any]:
     return {"duration": dur, "width": int(video.get("width") or 0), "height": int(video.get("height") or 0), "fps": round(fps, 3), "videoCodec": video.get("codec_name", "unknown"), "audioCodec": audio.get("codec_name") if audio else None, "captureTime": capture}
 
 
-def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, Any]:
+def scan_folder(source: str, destination: str, on_progress=None, cancelled=None) -> dict[str, Any]:
     src, dst = safe_directory(source, "Source"), safe_directory(destination, "Destination")
     if src == dst or src in dst.parents or dst in src.parents:
         raise HTTPException(400, "Source and destination folders must be separate and not nested")
@@ -242,8 +254,10 @@ def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, An
         raise exc
 
     for root, dirs, files in os.walk(src, onerror=walk_error):
+        if cancelled and cancelled.is_set(): raise ScanCancelled()
         dirs[:] = sorted([d for d in dirs if not (Path(root) / d).is_symlink()], key=str.casefold)
         for name in files:
+            if cancelled and cancelled.is_set(): raise ScanCancelled()
             path = Path(root) / name
             discovered += 1
             try:
@@ -264,6 +278,7 @@ def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, An
     probe_started = time.monotonic()
     update(stage="probe", stageLabel="Checking video files", currentPath="", filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=0, readableVideos=0, unreadableVideos=0, percent=100 if not candidates else 0)
     for index, path in enumerate(candidates, 1):
+        if cancelled and cancelled.is_set(): raise ScanCancelled()
         try:
             meta = probe(path)
             if meta["duration"] <= 0:
@@ -369,6 +384,10 @@ def current_video_signature(source: str, on_progress=None) -> list[tuple[str, in
     return sorted(signature)
 
 
+class ScanCancelled(Exception):
+    pass
+
+
 def scan_worker(scan_id: str, request: dict[str, Any]) -> None:
     state = scan_jobs[scan_id]
     state.update({"status": "running", "startedMonotonic": time.monotonic()})
@@ -377,11 +396,13 @@ def scan_worker(scan_id: str, request: dict[str, Any]) -> None:
         state["progress"] = values
 
     try:
-        data = scan_folder(request["source"], request["destination"], progress)
+        data = scan_folder(request["source"], request["destination"], progress, state["cancel"])
         plans = plan_sets(data["clips"], request["target"])
         summary = {**summarize_scan(data, plans, request["target"]), "target": request["target"]}
         state.update({"status": "completed", "result": {**data, "warnings": [], "plans": plans}, "summary": summary, "finishedAt": time.time()})
         state["progress"].update({"stage": "complete", "stageLabel": "Scan complete", "percent": 100, "elapsedSeconds": round(time.monotonic() - state["startedMonotonic"], 1)})
+    except ScanCancelled:
+        state.update({"status": "cancelled", "finishedAt": time.time()})
     except HTTPException as exc:
         state.update({"status": "failed", "error": exc.detail, "finishedAt": time.time()})
     except Exception as exc:
@@ -690,9 +711,19 @@ def start_scan(req: ScanRequest):
         if previous.get("status") in {"completed", "failed"}:
             scan_jobs.pop(previous_id, None)
     scan_id = str(uuid.uuid4())
-    scan_jobs[scan_id] = {"id": scan_id, "status": "queued", "request": req.model_dump(), "progress": {"stage": "queued", "stageLabel": "Queued", "filesDiscovered": 0, "scannedBytes": 0, "videoCandidates": 0, "filesProbed": 0, "readableVideos": 0, "unreadableVideos": 0, "percent": None, "elapsedSeconds": 0}}
+    scan_jobs[scan_id] = {"id": scan_id, "status": "queued", "request": req.model_dump(), "cancel": threading.Event(), "progress": {"stage": "queued", "stageLabel": "Queued", "filesDiscovered": 0, "scannedBytes": 0, "videoCandidates": 0, "filesProbed": 0, "readableVideos": 0, "unreadableVideos": 0, "percent": None, "elapsedSeconds": 0}}
     pool.submit(scan_worker, scan_id, req.model_dump())
     return {"id": scan_id, "status": "queued", "progress": scan_jobs[scan_id]["progress"]}
+
+
+@app.post("/api/scans/{scan_id}/cancel")
+def cancel_scan(scan_id: str):
+    state = scan_jobs.get(scan_id)
+    if not state: raise HTTPException(404, "Scan not found")
+    if state["status"] in {"queued", "running"}:
+        state["cancel"].set()
+        state["status"] = "cancelling"
+    return {"id": scan_id, "status": state["status"]}
 
 
 @app.get("/api/scans/{scan_id}")
