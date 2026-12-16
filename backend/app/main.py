@@ -317,12 +317,30 @@ def destination_space(path: str):
 @app.get("/api/pick-folder")
 def pick_folder():
     try:
+        if platform.system() == "Darwin":
+            # Tk's Aqua event loop can hang when initialized from FastAPI's worker
+            # thread. Let macOS own the native dialog in its own process instead.
+            result = subprocess.run(
+                ["/usr/bin/osascript", "-e", 'POSIX path of (choose folder with prompt "Choose a folder")'],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if result.returncode:
+                if "-128" in result.stderr or "User canceled" in result.stderr:
+                    return {"path": ""}
+                detail = result.stderr.strip() or "macOS could not open the folder picker"
+                raise HTTPException(500, detail)
+            return {"path": result.stdout.strip().rstrip("/")}
+
         import tkinter as tk
         from tkinter import filedialog
         root = tk.Tk(); root.withdraw(); root.attributes("-topmost", True)
         folder = filedialog.askdirectory(parent=root, mustexist=True)
         root.destroy()
         return {"path": folder}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(501, f"Native folder picker unavailable: {exc}")
 
