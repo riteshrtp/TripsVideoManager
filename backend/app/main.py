@@ -21,6 +21,7 @@ import psutil
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from send2trash import send2trash
 
 APP_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = Path.home() / ".trips-video-manager"
@@ -31,6 +32,7 @@ CHANNELS = {"main": ("Youtube Main", 20 * 60), "backup": ("Youtube Backup", 540 
 pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trip-worker")
 jobs: dict[str, dict[str, Any]] = {}
 scan_jobs: dict[str, dict[str, Any]] = {}
+cleanup_jobs: dict[str, dict[str, Any]] = {}
 cancel_flags: dict[str, threading.Event] = {}
 job_lock = threading.RLock()
 app = FastAPI(title="Trips Video Manager", version="1.0.0")
@@ -65,6 +67,15 @@ class RunRequest(ScanRequest):
     quality: Literal["4k", "1080p", "original"] = "1080p"
 
 
+class DestinationRequest(BaseModel):
+    path: str
+    source: str = ""
+
+
+class DestinationCleanupRequest(DestinationRequest):
+    mode: Literal["archive", "clear"]
+
+
 class SettingsRequest(BaseModel):
     source: str = ""
     destination: str = ""
@@ -81,6 +92,84 @@ def safe_directory(path: str, label: str) -> Path:
     if not os.access(p, os.R_OK | os.X_OK):
         raise HTTPException(403, f"{label} folder cannot be read")
     return p
+
+
+def inspect_destination(path: str, source: str = "") -> dict[str, Any]:
+    dst = safe_directory(path, "Destination")
+    src = Path(source).expanduser().resolve() if source.strip() else None
+    can_cleanup = bool(src and src.exists() and src.is_dir() and src != dst and src not in dst.parents and dst not in src.parents)
+    safety_message = "" if can_cleanup else "Choose a separate source folder before cleaning this destination."
+    try:
+        with os.scandir(dst) as entries:
+            count = sum(1 for _ in entries)
+    except OSError as exc:
+        raise HTTPException(403, f"Destination cannot be listed: {exc}")
+    return {"path": str(dst), "hasContent": count > 0, "entryCount": count, "canCleanup": can_cleanup, "safetyMessage": safety_message}
+
+
+def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
+    state = cleanup_jobs[job_id]
+    started = time.monotonic()
+    try:
+        info = inspect_destination(request["path"], request.get("source", ""))
+        if not info["hasContent"] or not info["canCleanup"]:
+            raise RuntimeError("Destination is empty or overlaps the source folder")
+        dst = Path(info["path"])
+        with os.scandir(dst) as entries:
+            items = sorted([Path(entry.path) for entry in entries], key=lambda p: p.name.casefold())
+        sizes: dict[str, int] = {}
+        file_counts: dict[str, int] = {}
+        total_bytes = total_files = indexed = 0
+        state["status"] = "running"
+        state["progress"].update(stage="index", stageLabel="Measuring destination contents", itemsTotal=len(items), itemsDone=0, filesIndexed=0, bytesIndexed=0, bytesTotal=None, percent=None)
+        for item in items:
+            item_bytes = item_files = 0
+            if item.is_symlink():
+                try: item_bytes = item.lstat().st_size
+                except OSError: pass
+            elif item.is_dir():
+                for root, dirs, files in os.walk(item, followlinks=False):
+                    dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+                    for name in files:
+                        f = Path(root) / name
+                        try:
+                            st = f.lstat(); item_bytes += st.st_size
+                            if not f.is_symlink(): item_files += 1
+                        except OSError: pass
+                        indexed += 1
+                        state["progress"].update(currentPath=str(f), filesIndexed=indexed, bytesIndexed=total_bytes + item_bytes, elapsedSeconds=round(time.monotonic()-started, 1))
+            else:
+                try: item_bytes = item.stat().st_size; item_files = 1
+                except OSError: pass
+            sizes[str(item)] = item_bytes; file_counts[str(item)] = item_files
+            total_bytes += item_bytes; total_files += item_files
+            state["progress"].update(filesIndexed=indexed, bytesIndexed=total_bytes, bytesTotal=None)
+        state["progress"].update(stage="move", stageLabel="Moving destination contents", filesIndexed=total_files, bytesIndexed=total_bytes, bytesTotal=total_bytes, percent=0, itemsDone=0)
+        archive_path = ""
+        if request["mode"] == "archive":
+            base = dst / f"Archived_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
+            archive = base; suffix = 1
+            while archive.exists():
+                archive = dst / f"{base.name}_{suffix}"; suffix += 1
+            archive.mkdir()
+            archive_path = str(archive)
+        errors = []; moved_bytes = 0; completed = 0
+        for item in items:
+            state["progress"].update(currentPath=str(item))
+            try:
+                if request["mode"] == "archive": shutil.move(str(item), str(Path(archive_path) / item.name))
+                else: send2trash(str(item))
+                moved_bytes += sizes.get(str(item), 0)
+            except Exception as exc:
+                if len(errors) < 100: errors.append({"path": str(item), "message": str(exc)})
+            completed += 1
+            state["progress"].update(itemsDone=completed, itemsTotal=len(items), bytesMoved=moved_bytes, percent=round(completed / max(len(items), 1) * 100, 1), elapsedSeconds=round(time.monotonic()-started, 1), currentPath=str(item))
+        state["status"] = "partial" if errors else "completed"
+        state["result"] = {"mode": request["mode"], "archivePath": archive_path, "itemsTotal": len(items), "itemsDone": completed, "filesIndexed": total_files, "bytesMoved": moved_bytes, "errorCount": len(errors), "errors": errors}
+        state["progress"].update(stage="done", stageLabel="Destination cleanup complete" if not errors else "Cleanup finished with issues", currentPath="", percent=100, elapsedSeconds=round(time.monotonic()-started, 1))
+    except Exception as exc:
+        state["status"] = "failed"; state["error"] = str(exc)
+        state["progress"].update(stage="failed", stageLabel="Destination cleanup failed", elapsedSeconds=round(time.monotonic()-started, 1))
 
 
 def parse_creation_time(path: Path) -> float:
@@ -133,8 +222,8 @@ def probe(path: Path) -> dict[str, Any]:
 
 def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, Any]:
     src, dst = safe_directory(source, "Source"), safe_directory(destination, "Destination")
-    if src == dst or src in dst.parents:
-        raise HTTPException(400, "Destination cannot be the source folder or inside it")
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise HTTPException(400, "Source and destination folders must be separate and not nested")
     clips, warnings = [], []
     candidates = []
     signature = []
@@ -509,6 +598,31 @@ def destination_space(path: str):
     p = safe_directory(path, "Destination")
     usage = shutil.disk_usage(p)
     return {"path": str(p), "freeSpace": usage.free, "totalSpace": usage.total}
+
+
+@app.post("/api/destination/inspect")
+def destination_inspect(req: DestinationRequest):
+    return inspect_destination(req.path, req.source)
+
+
+@app.post("/api/destination/cleanup")
+def start_destination_cleanup(req: DestinationCleanupRequest):
+    info = inspect_destination(req.path, req.source)
+    if not info["canCleanup"]:
+        raise HTTPException(400, info["safetyMessage"])
+    if not info["hasContent"]:
+        raise HTTPException(400, "Destination is already empty")
+    job_id = str(uuid.uuid4())
+    cleanup_jobs[job_id] = {"id": job_id, "status": "queued", "request": req.model_dump(), "progress": {"stage": "queued", "stageLabel": "Queued", "itemsTotal": info["entryCount"], "itemsDone": 0, "filesIndexed": 0, "bytesIndexed": 0, "bytesTotal": None, "bytesMoved": 0, "percent": None, "elapsedSeconds": 0}}
+    pool.submit(cleanup_worker, job_id, req.model_dump())
+    return {"id": job_id, "status": "queued", "progress": cleanup_jobs[job_id]["progress"]}
+
+
+@app.get("/api/destination/cleanup/{job_id}")
+def get_destination_cleanup(job_id: str):
+    state = cleanup_jobs.get(job_id)
+    if not state: raise HTTPException(404, "Destination cleanup not found")
+    return {"id": job_id, "status": state["status"], "progress": state.get("progress", {}), "result": state.get("result"), "error": state.get("error")}
 
 
 @app.get("/api/pick-folder")

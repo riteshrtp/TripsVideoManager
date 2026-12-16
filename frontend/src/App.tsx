@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import axios from 'axios';
 import {
@@ -31,6 +31,8 @@ type PlanSummary = { channel:string; channelFolder:string; setCount:number; clip
 type ScanSummary = { source:string; destination:string; scannedAt:number; stats:ScanStats; freeSpace:number; planSummary:PlanSummary[]; exceptionCount:number; exceptions:{type:string;name:string;path:string;message:string;duration?:number;channels?:string[]}[]; exceptionsTruncated:boolean };
 type ScanProgress = { stage:string; stageLabel:string; filesDiscovered:number; scannedBytes:number; totalBytes:number; videoCandidates:number; filesProbed:number; readableVideos:number; unreadableVideos:number; percent:number|null; elapsedSeconds:number; etaSeconds:number|null; currentPath:string };
 type JobProgress = { stage:string; setsCompleted:number; setsTotal:number; filesCopied:number; filesToCopy:number; copyBytes:number; copyBytesTotal:number; copyPercent:number; copySpeedBytesPerSecond:number; currentFileBytes:number; currentFileSize:number; encodeClipsCompleted:number; encodeClipsTotal:number; encodeVideoSecondsDone:number; encodeVideoSecondsTotal:number; encodePercent:number; encodeCurrentPercent:number; encodedBytes:number; failed:number; elapsedSeconds:number; etaSeconds:number|null; currentFile:string; currentSet:string; filesDiscovered?:number; currentPath?:string };
+type CleanupProgress = {stage:string;stageLabel:string;itemsTotal:number;itemsDone:number;filesIndexed:number;bytesIndexed:number;bytesTotal:number|null;bytesMoved:number;percent:number|null;elapsedSeconds:number;currentPath:string};
+type CleanupJob = {id:string;status:string;progress:CleanupProgress;result?:{mode:string;archivePath:string;itemsTotal:number;itemsDone:number;filesIndexed:number;bytesMoved:number;errorCount:number;errors:{path:string;message:string}[]};error?:string};
 type Job = { id:string; status:string; operation:string; progress:JobProgress; result?:{runFolder?:string;outputCount?:number;outputsTruncated?:boolean;errors?:{file?:string;set?:string;error:string}[];errorsTruncated?:boolean;errorCount?:number}; error?:string };
 const API='/api';
 const defaults:Settings={source:'',destination:'',workflow:'curate',target:'main',quality:'1080p',openAfter:false};
@@ -57,6 +59,10 @@ export default function App(){
   const [health,setHealth]=useState<any>(null);
   const [sourceSize,setSourceSize]=useState(0);
   const [destinationFree,setDestinationFree]=useState(0);
+  const [destinationReview,setDestinationReview]=useState<any>(null);
+  const [cleanupTaskId,setCleanupTaskId]=useState('');
+  const [cleanupJob,setCleanupJob]=useState<CleanupJob|null>(null);
+  const checkedDestination=useRef('');
 
   const patchSettings=(updates:Partial<Settings>)=>setSettings(old=>({...old,...updates}));
   const loadSettings=useCallback(async()=>{try{const {data}=await axios.get(`${API}/settings`);setSettings({...defaults,...data})}catch{}},[]);
@@ -67,6 +73,7 @@ export default function App(){
   useEffect(()=>{setSourceSize(0)},[settings.source]);
   useEffect(()=>{let active=true;const refresh=()=>axios.get(`${API}/system`).then(({data})=>{if(!active)return;setMetrics(data);setCpuTrail(old=>[...old.slice(-23),{t:new Date().toLocaleTimeString([],{minute:'2-digit',second:'2-digit'}),cpu:data.cpu}])}).catch(()=>{});refresh();const timer=setInterval(refresh,1500);return()=>{active=false;clearInterval(timer)}},[]);
   useEffect(()=>{if(!settings.destination)return;let active=true;const refresh=()=>axios.get(`${API}/destination-space`,{params:{path:settings.destination}}).then(({data})=>{if(active)setDestinationFree(data.freeSpace)}).catch(()=>{if(active)setDestinationFree(0)});refresh();const timer=setInterval(refresh,2500);return()=>{active=false;clearInterval(timer)}},[settings.destination]);
+  useEffect(()=>{if(!settings.destination)return;const key=`${settings.destination}\n${settings.source}`;if(checkedDestination.current===key)return;const timer=setTimeout(()=>{checkedDestination.current=key;axios.post(`${API}/destination/inspect`,{path:settings.destination,source:settings.source}).then(({data})=>{if(data.hasContent)setDestinationReview(data)}).catch(()=>{})},450);return()=>clearTimeout(timer)},[settings.destination,settings.source]);
 
   useEffect(()=>{
     if(!scanTaskId)return;let active=true;
@@ -96,6 +103,7 @@ export default function App(){
   },[job?.id,job?.status,loadHistory,settings.openAfter]);
 
   const chooseFolder=async(key:'source'|'destination')=>{try{const {data}=await axios.get(`${API}/pick-folder`);if(data.path)patchSettings({[key]:data.path})}catch(error:any){setToast(error.response?.data?.detail||'Use the path field to enter a folder location.')}};
+  const beginCleanup=async(mode:'archive'|'clear')=>{try{const {data}=await axios.post(`${API}/destination/cleanup`,{path:settings.destination,source:settings.source,mode});setCleanupTaskId(data.id);setCleanupJob(data);setDestinationReview(null)}catch(error:any){setToast(error.response?.data?.detail||'Could not prepare the destination.')}};
   const startScan=async()=>{
     setBusy(true);setScan(null);setScanId('');setScanProgress(null);
     try{const {data}=await axios.post(`${API}/scans`,{source:settings.source,destination:settings.destination,target:settings.target});setScanTaskId(data.id);setScanProgress(data.progress)}
@@ -108,6 +116,7 @@ export default function App(){
   };
   const cancel=async()=>{if(job)try{await axios.post(`${API}/jobs/${job.id}/cancel`);setToast('Cancellation requested. The current operation will stop safely.')}catch{}};
   const openOutput=async(path?:string)=>{if(!path)return;try{await axios.post(`${API}/open-folder`,{path})}catch(error:any){setToast(error.response?.data?.detail||'Unable to open the output folder.')}};
+  useEffect(()=>{if(!cleanupTaskId)return;let active=true;const poll=()=>axios.get(`${API}/destination/cleanup/${cleanupTaskId}`).then(({data})=>{if(!active)return;setCleanupJob(data);if(['completed','partial','failed'].includes(data.status)){setCleanupTaskId('');if(data.status==='completed'){setToast(data.result?.mode==='archive'?`Archived destination contents to ${data.result.archivePath}`:'Moved destination contents to Trash');setTimeout(()=>startScan(),250)}else setToast(data.error||`Destination cleanup ${data.status}; review issues before scanning.`)}}).catch((error)=>{if(active){setCleanupTaskId('');setToast(error.response?.data?.detail||'Destination cleanup connection was lost.')}});poll();const timer=setInterval(poll,650);return()=>{active=false;clearInterval(timer)}},[cleanupTaskId]);
 
   const activeJob=!!job&&!['completed','partial','failed','cancelled'].includes(job.status);
   const currentFree=destinationFree||scan?.freeSpace||0;
@@ -202,6 +211,8 @@ export default function App(){
       </Paper>}
     </div>
 
+    {cleanupJob&&['queued','running'].includes(cleanupJob.status)&&<Paper className="panel" sx={{mb:2,p:2.2}}><Typography variant="body2" fontWeight={700}>{cleanupJob.progress.stageLabel||'Preparing destination'}</Typography><LinearProgress variant={cleanupJob.progress.percent==null?'indeterminate':'determinate'} value={cleanupJob.progress.percent||0} sx={{height:8,borderRadius:8,my:1}}/><Stack direction="row" spacing={2} flexWrap="wrap" useFlexGap><Typography variant="caption" color="text.secondary">{cleanupJob.progress.itemsDone}/{cleanupJob.progress.itemsTotal} items moved</Typography><Typography variant="caption" color="text.secondary">{cleanupJob.progress.filesIndexed.toLocaleString()} files indexed</Typography><Typography variant="caption" color="text.secondary">{bytes(cleanupJob.progress.stage==='index'?cleanupJob.progress.bytesIndexed:cleanupJob.progress.bytesMoved)} {cleanupJob.progress.stage==='index'?'measured':'moved'} · {elapsed(cleanupJob.progress.elapsedSeconds)} elapsed</Typography></Stack><Typography variant="caption" className="mono" color="text.secondary" sx={{display:'block',mt:.7,overflow:'hidden',whiteSpace:'nowrap',textOverflow:'ellipsis'}} title={cleanupJob.progress.currentPath}>{cleanupJob.progress.currentPath||'Preparing…'}</Typography></Paper>}
+
     <aside className="responsive-stack">
       <Paper className="panel" sx={{p:2.3}}><Stack direction="row" alignItems="center" justifyContent="space-between"><Typography className="section-label">Your system</Typography><Chip size="small" label="LIVE" sx={{height:20,fontSize:9,bgcolor:'#eef7f3',color:'#31856f',fontWeight:700}}/></Stack>
         <Stack spacing={1.1} sx={{mt:1.7}}>
@@ -214,6 +225,8 @@ export default function App(){
       <Paper className="panel" sx={{p:2.3}}><Typography className="section-label">Useful details</Typography><Stack spacing={1.6} sx={{mt:1.5}}><Info icon={<AccessTimeRoundedIcon fontSize="small"/>} title="Oldest clips first" body="Capture timestamps drive chronological set planning."/><Info icon={<CheckCircleRoundedIcon fontSize="small"/>} title="Safe output folders" body="Each run gets a new folder. Originals are never changed."/><Info icon={<ErrorOutlineRoundedIcon fontSize="small"/>} title="Nothing is published" body="Files stay local. The app never uploads to YouTube."/></Stack></Paper>
       {history.length>0&&<Paper className="panel" sx={{p:2.3}}><Stack direction="row" justifyContent="space-between" alignItems="center"><Typography className="section-label">Recent runs</Typography><Button size="small" onClick={()=>setSide('history')}>View all</Button></Stack>{history.slice(0,3).map(item=><div key={item.id} className="activity-item"><Stack direction="row" justifyContent="space-between"><span>{new Date(item.startedAt).toLocaleDateString()}</span><Chip size="small" label={item.status} sx={{height:19,fontSize:9}}/></Stack><div style={{marginTop:5,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{item.result?.runFolder||item.settings?.workflow}</div></div>)}</Paper>}
     </aside></div>
+
+    <Dialog open={!!destinationReview} onClose={()=>{setDestinationReview(null);if(settings.source&&settings.destination)startScan()}} maxWidth="sm" fullWidth><DialogTitle sx={{fontWeight:700}}>Destination folder already has files</DialogTitle><DialogContent><Typography variant="body2" color="text.secondary" sx={{mb:1.5}}>{destinationReview?.entryCount?.toLocaleString()} top-level items are already in this folder. Choose what to do before the source scan continues.</Typography>{!destinationReview?.canCleanup&&<Alert severity="warning" sx={{mb:1.5}}>{destinationReview?.safetyMessage}</Alert>}<Stack spacing={1}><Button variant="contained" disabled={!destinationReview?.canCleanup} onClick={()=>beginCleanup('archive')}>Archive existing contents</Button><Typography variant="caption" color="text.secondary">Moves items into a new Archived_YYYY-MM-DD_HH-mm-ss folder here.</Typography><Button color="warning" variant="outlined" disabled={!destinationReview?.canCleanup} onClick={()=>beginCleanup('clear')}>Clear (move to Trash)</Button><Typography variant="caption" color="text.secondary">Moves each item to the system Trash so it can be restored.</Typography></Stack></DialogContent><DialogActions><Button onClick={()=>{setDestinationReview(null);if(settings.source&&settings.destination)startScan()}}>Keep existing folder and continue</Button></DialogActions></Dialog>
 
     <Dialog open={preview} onClose={()=>setPreview(false)} maxWidth="sm" fullWidth><DialogTitle sx={{fontWeight:700}}>Review trip summary</DialogTitle><DialogContent><Typography variant="body2" color="text.secondary" sx={{mb:2}}>The output will be written to a new run folder. The full clip and set lists remain hidden unless the scan found an exception.</Typography><Stack spacing={1} sx={{p:1.5,bgcolor:'#f8f8fb',borderRadius:2}}><Typography variant="body2"><b>{scan?.stats.readableVideos.toLocaleString()} videos</b> · {duration(scan?.stats.totalDuration||0)} total runtime</Typography><Typography variant="body2"><b>Planned sets:</b> {plans.map(p=>`${p.channelFolder} ${p.setCount}`).join(' · ')}</Typography><Typography variant="body2"><b>Workflow:</b> {settings.workflow==='both_workflows'?'Curate + compile':settings.workflow==='compile'?'Compile videos':'Curate files'}</Typography><Typography variant="body2"><b>Estimated output:</b> about {bytes(estimatedBytes)} · free space {bytes(currentFree)}</Typography><Typography variant="caption" color="text.secondary" sx={{wordBreak:'break-all'}}>Output: {settings.destination}/Trips_Run_…</Typography></Stack>{lowSpace&&<Alert severity="warning" sx={{mt:2}}>Available space may be low for this run.</Alert>}{scan?.exceptionCount? <Button sx={{mt:1}} onClick={()=>setExceptionsOpen(true)}>Review {scan.exceptionCount} exceptions</Button>:null}</DialogContent><DialogActions sx={{px:3,pb:2}}><Button onClick={()=>setPreview(false)}>Back</Button><Button variant="contained" startIcon={<PlayArrowRoundedIcon/>} onClick={beginRun}>Start processing</Button></DialogActions></Dialog>
 
