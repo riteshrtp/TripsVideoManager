@@ -6,10 +6,10 @@ The Vite development server serves the React/TypeScript UI on port 5173 and prox
 
 ## Data flow
 
-1. The scan endpoint recursively discovers candidate media, probes candidates using FFprobe, resolves capture ordering, calculates source size and destination free space, and returns per-channel plans.
-2. The preview reviews clips, warnings, set assignments, workflow, channel and quality.
-3. The job endpoint rescans to reject removed or changed input sets, then queues an isolated run directory.
-4. Curate copies are collision-safe and retain metadata with `copy2`. Compilation normalizes each clip into a temporary H.264/AAC segment then stream-copies the segments into a compatible MP4.
+1. A background scan task recursively indexes files, reports discovery progress, probes candidates using FFprobe, resolves capture ordering, calculates source size and destination free space, and creates per-channel plans. The API returns aggregate statistics and capped exception details rather than sending the full clip catalog to the browser.
+2. The preview confirms aggregate statistics, warnings, workflow, channel and quality. Clip and set lists stay hidden during normal use.
+3. The job endpoint queues an isolated run directory. A background file signature pass checks that candidate files have not changed since the scan.
+4. Curate copies are collision-safe, chunked for live byte and speed progress, and retain file metadata. Compilation normalizes each clip into a temporary H.264/AAC segment while FFmpeg progress reports per-clip status and encoded media time, then stream-copies segments into a compatible MP4.
 5. Run summaries and settings are persisted in a local SQLite database under the user's home directory.
 
 ## Safety boundaries

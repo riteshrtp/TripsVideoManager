@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -29,6 +30,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mts", ".m2ts", ".w
 CHANNELS = {"main": ("Youtube Main", 20 * 60), "backup": ("Youtube Backup", 540 * 60)}
 pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trip-worker")
 jobs: dict[str, dict[str, Any]] = {}
+scan_jobs: dict[str, dict[str, Any]] = {}
 cancel_flags: dict[str, threading.Event] = {}
 job_lock = threading.RLock()
 app = FastAPI(title="Trips Video Manager", version="1.0.0")
@@ -58,10 +60,9 @@ class ScanRequest(BaseModel):
 
 
 class RunRequest(ScanRequest):
+    scanId: str
     workflow: Literal["curate", "compile", "both_workflows"] = "curate"
     quality: Literal["4k", "1080p", "original"] = "1080p"
-    files: list[dict[str, Any]]
-    plan: list[dict[str, Any]]
 
 
 class SettingsRequest(BaseModel):
@@ -130,19 +131,45 @@ def probe(path: Path) -> dict[str, Any]:
     return {"duration": dur, "width": int(video.get("width") or 0), "height": int(video.get("height") or 0), "fps": round(fps, 3), "videoCodec": video.get("codec_name", "unknown"), "audioCodec": audio.get("codec_name") if audio else None, "captureTime": capture}
 
 
-def scan_folder(source: str, destination: str) -> dict[str, Any]:
+def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, Any]:
     src, dst = safe_directory(source, "Source"), safe_directory(destination, "Destination")
     if src == dst or src in dst.parents:
         raise HTTPException(400, "Destination cannot be the source folder or inside it")
     clips, warnings = [], []
     candidates = []
+    signature = []
+    totals = 0
+    discovered = 0
+    scan_started = time.monotonic()
+
+    def update(**values):
+        if on_progress:
+            on_progress({"elapsedSeconds": round(time.monotonic() - scan_started, 1), **values})
+
+    update(stage="discover", stageLabel="Finding files", currentPath=str(src), filesDiscovered=0, scannedBytes=0, totalBytes=0, videoCandidates=0, filesProbed=0, readableVideos=0, unreadableVideos=0, percent=None)
     for root, dirs, files in os.walk(src):
         dirs[:] = sorted([d for d in dirs if not (Path(root) / d).is_symlink()], key=str.casefold)
         for name in files:
             path = Path(root) / name
+            discovered += 1
+            try:
+                stat = path.stat()
+                totals += stat.st_size
+            except OSError:
+                stat = None
             if path.suffix.lower() in VIDEO_EXTENSIONS:
                 candidates.append(path)
-    for path in candidates:
+                if stat:
+                    signature.append((str(path.relative_to(src)), stat.st_size, stat.st_mtime_ns))
+                else:
+                    signature.append((str(path.relative_to(src)), -1, -1))
+            if discovered % 16 == 0:
+                update(stage="discover", stageLabel="Finding files", currentPath=str(path), filesDiscovered=discovered, scannedBytes=totals, totalBytes=0, videoCandidates=len(candidates), filesProbed=0, readableVideos=0, unreadableVideos=0, percent=None)
+        update(stage="discover", stageLabel="Finding files", currentPath=root, filesDiscovered=discovered, scannedBytes=totals, totalBytes=0, videoCandidates=len(candidates), filesProbed=0, readableVideos=0, unreadableVideos=0, percent=None)
+    total_video_bytes = 0
+    probe_started = time.monotonic()
+    update(stage="probe", stageLabel="Checking video files", currentPath="", filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=0, readableVideos=0, unreadableVideos=0, percent=100 if not candidates else 0)
+    for index, path in enumerate(candidates, 1):
         try:
             meta = probe(path)
             if meta["duration"] <= 0:
@@ -158,16 +185,15 @@ def scan_folder(source: str, destination: str) -> dict[str, Any]:
                     else:
                         ts, source_name = 0.0, "Filename order"
             stat = path.stat()
-            clips.append({"id": str(uuid.uuid5(uuid.NAMESPACE_URL, str(path))), "path": str(path), "name": path.name, "relativePath": str(path.relative_to(src)), "size": stat.st_size, "modifiedTime": stat.st_mtime_ns, "timestamp": ts, "timestampSource": source_name, **meta, "warning": None})
+            total_video_bytes += stat.st_size
+            clips.append({"id": str(uuid.uuid5(uuid.NAMESPACE_URL, str(path))), "path": str(path), "name": path.name, "relativePath": str(path.relative_to(src)), "size": stat.st_size, "timestamp": ts, "timestampSource": source_name, **meta, "warning": None})
         except Exception as exc:
             warnings.append({"path": str(path), "name": path.name, "message": str(exc)})
+        probe_elapsed = max(.1, time.monotonic() - probe_started)
+        probe_rate = index / probe_elapsed
+        update(stage="probe", stageLabel="Checking video files", currentPath=str(path), filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=index, readableVideos=len(clips), unreadableVideos=len(warnings), percent=round(index * 100 / len(candidates)) if candidates else 100, etaSeconds=round((len(candidates) - index) / probe_rate) if probe_rate else None)
     clips.sort(key=lambda c: (c["timestamp"], c["name"].casefold(), c["path"].casefold()))
-    totals = 0
-    for root, _, files in os.walk(src):
-        for name in files:
-            try: totals += (Path(root) / name).stat().st_size
-            except OSError: pass
-    return {"source": str(src), "destination": str(dst), "clips": clips, "warnings": warnings, "sourceSize": totals, "freeSpace": shutil.disk_usage(dst).free, "scannedAt": time.time()}
+    return {"source": str(src), "destination": str(dst), "clips": clips, "warnings": warnings, "sourceSize": totals, "videoSize": total_video_bytes, "fileCount": discovered, "fileSignature": sorted(signature), "freeSpace": shutil.disk_usage(dst).free, "scannedAt": time.time()}
 
 
 def plan_sets(files: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
@@ -188,8 +214,81 @@ def plan_sets(files: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
         for index, group in enumerate(sets, 1):
             seconds = sum(float(c["duration"]) for c in group)
             minutes = int((seconds + 59) // 60)
-            plans.append({"channel": channel, "channelFolder": label, "setNumber": index, "setName": f"Video_Set_{index}_{minutes}_minutes", "duration": seconds, "limit": limit, "overLimit": seconds > limit, "clips": [c["id"] for c in group], "fileNames": [c["name"] for c in group]})
+            plans.append({"channel": channel, "channelFolder": label, "setNumber": index, "setName": f"Video_Set_{index}_{minutes}_minutes", "duration": seconds, "limit": limit, "overLimit": seconds > limit, "clips": [c["id"] for c in group]})
     return plans
+
+
+def summarize_scan(data: dict[str, Any], plans: list[dict[str, Any]], target: str) -> dict[str, Any]:
+    clips = data["clips"]
+    total_duration = sum(c["duration"] for c in clips)
+    modes = ["main", "backup"] if target == "both" else [target]
+    exceptions = []
+    exception_count = 0
+    for warning in data["warnings"]:
+        exception_count += 1
+        if len(exceptions) < 100:
+            exceptions.append({"type": "unreadable", **warning})
+    for clip in clips:
+        channels = [CHANNELS[m][0] for m in modes if clip["duration"] > CHANNELS[m][1]]
+        if channels:
+            exception_count += 1
+            if len(exceptions) < 100:
+                exceptions.append({"type": "over_limit", "name": clip["name"], "path": clip["relativePath"], "duration": clip["duration"], "channels": channels, "message": f"This clip exceeds the {', '.join(channels)} set limit and will be placed alone."})
+    plan_summary = []
+    for mode in modes:
+        channel_plans = [p for p in plans if p["channel"] == mode]
+        plan_summary.append({"channel": mode, "channelFolder": CHANNELS[mode][0], "setCount": len(channel_plans), "clipAssignments": sum(len(p["clips"]) for p in channel_plans), "plannedDuration": sum(p["duration"] for p in channel_plans), "overLimitSets": sum(bool(p["overLimit"]) for p in channel_plans)})
+    codec_counts: dict[str, int] = {}
+    resolution_counts: dict[str, int] = {}
+    for clip in clips:
+        codec_counts[clip["videoCodec"]] = codec_counts.get(clip["videoCodec"], 0) + 1
+        resolution = f"{clip['width']}×{clip['height']}"
+        resolution_counts[resolution] = resolution_counts.get(resolution, 0) + 1
+    return {
+        "source": data["source"], "destination": data["destination"], "scannedAt": data["scannedAt"],
+        "stats": {"fileCount": data["fileCount"], "videoCandidates": len(clips) + len(data["warnings"]), "readableVideos": len(clips), "unreadableVideos": len(data["warnings"]), "sourceBytes": data["sourceSize"], "videoBytes": data["videoSize"], "totalDuration": total_duration, "averageDuration": total_duration / len(clips) if clips else 0, "longestDuration": max((c["duration"] for c in clips), default=0), "averageFps": sum(c["fps"] for c in clips) / len(clips) if clips else 0, "codecCounts": codec_counts, "resolutionCounts": resolution_counts},
+        "freeSpace": data["freeSpace"], "planSummary": plan_summary, "exceptionCount": exception_count, "exceptions": exceptions, "exceptionsTruncated": exception_count > len(exceptions),
+    }
+
+
+def current_video_signature(source: str, on_progress=None) -> list[tuple[str, int, int]]:
+    src = safe_directory(source, "Source")
+    signature = []
+    files_seen = 0
+    scan_started = time.monotonic()
+    for root, dirs, files in os.walk(src):
+        dirs[:] = sorted([d for d in dirs if not (Path(root) / d).is_symlink()], key=str.casefold)
+        for name in files:
+            files_seen += 1
+            path = Path(root) / name
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                try:
+                    stat = path.stat()
+                    signature.append((str(path.relative_to(src)), stat.st_size, stat.st_mtime_ns))
+                except OSError:
+                    signature.append((str(path.relative_to(src)), -1, -1))
+            if on_progress and files_seen % 16 == 0:
+                on_progress({"stage": "verify", "stageLabel": "Verifying source files", "filesDiscovered": files_seen, "currentPath": str(path), "elapsedSeconds": round(time.monotonic() - scan_started, 1), "percent": None})
+    return sorted(signature)
+
+
+def scan_worker(scan_id: str, request: dict[str, Any]) -> None:
+    state = scan_jobs[scan_id]
+    state.update({"status": "running", "startedMonotonic": time.monotonic()})
+
+    def progress(values: dict[str, Any]) -> None:
+        state["progress"] = values
+
+    try:
+        data = scan_folder(request["source"], request["destination"], progress)
+        plans = plan_sets(data["clips"], request["target"])
+        summary = {**summarize_scan(data, plans, request["target"]), "target": request["target"]}
+        state.update({"status": "completed", "result": {**data, "warnings": [], "plans": plans}, "summary": summary, "finishedAt": time.time()})
+        state["progress"].update({"stage": "complete", "stageLabel": "Scan complete", "percent": 100, "elapsedSeconds": round(time.monotonic() - state["startedMonotonic"], 1)})
+    except HTTPException as exc:
+        state.update({"status": "failed", "error": exc.detail, "finishedAt": time.time()})
+    except Exception as exc:
+        state.update({"status": "failed", "error": str(exc), "finishedAt": time.time()})
 
 
 def unique_path(path: Path) -> Path:
@@ -216,22 +315,74 @@ def ffmpeg_compile(clips: list[dict[str, Any]], output: Path, quality: str, temp
         bitrate = "40M" if width >= 3000 else "8M" if width >= 1800 else "5M"
     fps = min(60, max(24, round(max((float(c.get("fps", 30)) for c in clips), default=30))))
     normalized = []
+    completed_seconds = float(progress.get("encodeVideoSecondsDone", 0))
+    completed_bytes = int(progress.get("encodedBytes", 0))
     for i, clip in enumerate(clips):
         if cancelled.is_set(): raise InterruptedError("Cancelled")
         temp = temp_dir / f"segment_{i:05d}.mp4"
         vfilter = f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},setsar=1,format=yuv420p"
         has_audio = bool(clip.get("audioCodec"))
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", clip["path"]]
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y", "-i", clip["path"]]
         if not has_audio: cmd += ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={float(clip['duration']):.3f}"]
         cmd += ["-vf", vfilter, "-r", str(fps), "-c:v", "libx264", "-preset", "veryfast", "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", str(int(bitrate[:-1]) * 2) + "M", "-profile:v", "high", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest", str(temp)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode: raise RuntimeError(f"Encode failed for {clip['name']}: {(res.stderr or '')[-500:]}")
+        with tempfile.TemporaryFile(mode="w+t") as error_log:
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=error_log, text=True, bufsize=1)
+            last_seconds = 0.0
+            if process.stdout:
+                for line in process.stdout:
+                    if cancelled.is_set():
+                        process.terminate()
+                        process.wait()
+                        raise InterruptedError("Cancelled")
+                    key, _, value = line.strip().partition("=")
+                    if key == "out_time_us":
+                        current_seconds = min(float(clip["duration"]), max(0, int(value) / 1_000_000))
+                        last_seconds = max(last_seconds, current_seconds)
+                        overall_seconds = completed_seconds + last_seconds
+                        elapsed = max(.1, time.monotonic() - float(progress.get("encodeStartedMonotonic", time.monotonic())))
+                        speed = overall_seconds / elapsed
+                        remaining = max(0, float(progress.get("encodeVideoSecondsTotal", 0)) - overall_seconds)
+                        progress.update({"currentFile": clip["name"], "encodeCurrentPercent": round(last_seconds * 100 / max(.1, clip["duration"])), "encodeVideoSecondsDone": overall_seconds, "encodePercent": round(overall_seconds * 100 / max(.1, float(progress.get("encodeVideoSecondsTotal", 0)))), "etaSeconds": round(remaining / speed) if speed > 0 else None, "encodedBytes": completed_bytes + (temp.stat().st_size if temp.exists() else 0)})
+            return_code = process.wait()
+            error_log.seek(0)
+            error_text = error_log.read()
+        if return_code: raise RuntimeError(f"Encode failed for {clip['name']}: {(error_text or '')[-500:]}")
         normalized.append(temp)
-        progress.update({"operation": f"Encoded {i + 1} of {len(clips)} clips", "encoded": progress.get("encoded", 0) + 1})
+        completed_bytes += temp.stat().st_size
+        completed_seconds += float(clip["duration"])
+        progress.update({"operation": f"Encoded {i + 1} of {len(clips)} clips", "currentFile": clip["name"], "encoded": progress.get("encoded", 0) + 1, "encodeClipsCompleted": progress.get("encodeClipsCompleted", 0) + 1, "encodeVideoSecondsDone": completed_seconds, "encodeCurrentPercent": 100, "encodePercent": round(completed_seconds * 100 / max(.1, float(progress.get("encodeVideoSecondsTotal", 0))))})
     concat_file = temp_dir / "concat.txt"
     concat_file.write_text("".join(f"file '{str(p).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n" for p in normalized))
     res = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart", str(output)], capture_output=True, text=True)
     if res.returncode: raise RuntimeError(f"Could not assemble compiled video: {(res.stderr or '')[-500:]}")
+
+
+def copy_with_progress(clip: dict[str, Any], destination: Path, cancelled: threading.Event, progress: dict[str, Any], stage_started: float) -> None:
+    partial = destination.with_name(destination.name + f".partial-{uuid.uuid4().hex[:8]}")
+    copied = 0
+    base_bytes = int(progress.get("copyBytes", 0))
+    try:
+        with open(clip["path"], "rb") as source, open(partial, "xb") as target:
+            while True:
+                if cancelled.is_set():
+                    raise InterruptedError("Cancelled")
+                block = source.read(8 * 1024 * 1024)
+                if not block:
+                    break
+                target.write(block)
+                copied += len(block)
+                total = base_bytes + copied
+                elapsed = max(.1, time.monotonic() - stage_started)
+                speed = total / elapsed
+                remaining = max(0, int(progress.get("copyBytesTotal", 0)) - total)
+                progress.update({"currentFile": clip["name"], "currentFileBytes": copied, "currentFileSize": clip["size"], "copyBytes": total, "copyPercent": round(total * 100 / max(1, int(progress.get("copyBytesTotal", 0)))), "copySpeedBytesPerSecond": int(speed), "etaSeconds": round(remaining / speed) if speed > 0 else None})
+        shutil.copystat(clip["path"], partial)
+        os.replace(partial, destination)
+        progress.update({"filesCopied": int(progress.get("filesCopied", 0)) + 1, "currentFileBytes": clip["size"]})
+    except Exception:
+        try: partial.unlink(missing_ok=True)
+        except OSError: pass
+        raise
 
 
 def run_worker(job_id: str, request: dict[str, Any]) -> None:
@@ -239,49 +390,95 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
     state = jobs[job_id]
     clips_by_id = {c["id"]: c for c in request["files"]}
     started = datetime.now().astimezone().isoformat()
-    state.update({"status": "running", "startedAt": started, "operation": "Preparing output", "progress": {"completed": 0, "copied": 0, "encoded": 0, "failed": 0, "total": len(request["plan"])}})
+    run_started = time.monotonic()
+    should_copy = request["workflow"] in ("curate", "both_workflows")
+    should_encode = request["workflow"] in ("compile", "both_workflows")
+    copy_clips = [clips_by_id[cid] for p in request["plan"] for cid in p["clips"]] if should_copy else []
+    encode_clips = [clips_by_id[cid] for p in request["plan"] for cid in p["clips"]] if should_encode else []
+    progress = {"stage": "verify", "completed": 0, "setsCompleted": 0, "setsTotal": len(request["plan"]), "filesCopied": 0, "filesToCopy": len(copy_clips), "copyBytes": 0, "copyBytesTotal": sum(c["size"] for c in copy_clips), "copyPercent": 0, "encoded": 0, "encodeClipsCompleted": 0, "encodeClipsTotal": len(encode_clips), "encodeVideoSecondsDone": 0, "encodeVideoSecondsTotal": sum(c["duration"] for c in encode_clips), "encodePercent": 0, "encodeCurrentPercent": 0, "encodedBytes": 0, "failed": 0, "elapsedSeconds": 0, "etaSeconds": None, "currentFile": "", "currentSet": ""}
+    state.update({"status": "running", "startedAt": started, "startedMonotonic": run_started, "operation": "Verifying source files", "progress": progress})
     outputs, errors = [], []
+    output_count = 0
+    error_count = 0
+
+    def remember_output(path: str) -> None:
+        nonlocal output_count
+        output_count += 1
+        if len(outputs) < 100:
+            outputs.append(path)
+
+    def remember_error(error: dict[str, Any]) -> None:
+        nonlocal error_count
+        error_count += 1
+        if len(errors) < 100:
+            errors.append(error)
     run_root = Path(request["destination"]).expanduser().resolve() / f"Trips_Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id[:6]}"
     try:
+        state["progress"]["operation"] = "Verifying source files"
+        current_signature = current_video_signature(request["source"], lambda values: state["progress"].update(values))
+        if current_signature != request["expectedSignature"]:
+            raise RuntimeError("Source files changed since the scan. Scan the folder again before starting.")
+        state["progress"].update({"stage": "copy" if should_copy else "encode", "percent": 0, "verifyPercent": 100})
+        copy_started = time.monotonic()
+        encode_started = None
         for set_plan in request["plan"]:
             if cancel.is_set(): break
             target = run_root / set_plan["channelFolder"] / set_plan["setName"]
             target.mkdir(parents=True, exist_ok=False)
             group = [clips_by_id[x] for x in set_plan["clips"] if x in clips_by_id]
-            if request["workflow"] in ("curate", "both_workflows"):
+            state["progress"]["currentSet"] = f"{set_plan['channelFolder']} · Set {set_plan['setNumber']} of {sum(p['channel'] == set_plan['channel'] for p in request['plan'])}"
+            if should_copy:
+                state["progress"]["stage"] = "copy"
                 for clip in group:
                     if cancel.is_set(): break
                     try:
                         name = make_destination_name(clip)
                         dest = unique_path(target / name)
-                        shutil.copy2(clip["path"], dest)
-                        outputs.append(str(dest)); state["progress"]["copied"] += 1
+                        copy_with_progress(clip, dest, cancel, state["progress"], copy_started)
+                        remember_output(str(dest))
+                    except InterruptedError:
+                        break
                     except Exception as exc:
-                        errors.append({"file": clip["name"], "error": str(exc)}); state["progress"]["failed"] += 1
-                    state["operation"] = f"Copied {clip['name']}"
+                        remember_error({"file": clip["name"], "error": str(exc)}); state["progress"]["failed"] += 1
+                    state["operation"] = f"Copying {clip['name']}"
             if cancel.is_set(): break
-            if request["workflow"] in ("compile", "both_workflows"):
+            if should_encode:
+                state["progress"].update({"stage": "encode", "etaSeconds": None})
+                if encode_started is None:
+                    encode_started = time.monotonic()
+                    state["progress"]["encodeStartedMonotonic"] = encode_started
                 try:
                     output = unique_path(target / f"{set_plan['setName']}.mp4")
                     temp_dir = target / ".encoding"; temp_dir.mkdir()
                     ffmpeg_compile(group, output, request["quality"], temp_dir, cancel, state["progress"])
                     shutil.rmtree(temp_dir, ignore_errors=True)
-                    outputs.append(str(output))
+                    remember_output(str(output))
                 except InterruptedError:
                     break
                 except Exception as exc:
-                    errors.append({"set": set_plan["setName"], "error": str(exc)}); state["progress"]["failed"] += 1
+                    remember_error({"set": set_plan["setName"], "error": str(exc)}); state["progress"]["failed"] += 1
             state["progress"]["completed"] += 1
+            state["progress"]["setsCompleted"] += 1
             state["operation"] = f"Completed {set_plan['channelFolder']} / {set_plan['setName']}"
         status = "cancelled" if cancel.is_set() else "partial" if errors else "completed"
-        result = {"outputs": outputs, "errors": errors, "runFolder": str(run_root), "settings": {k: request[k] for k in ("source", "destination", "workflow", "target", "quality")}, "plan": request["plan"], "warnings": [f"{p['setName']} exceeds the target duration" for p in request["plan"] if p["overLimit"]]}
+        over_limit_count = 0
+        over_limit_warnings = []
+        for item in request["plan"]:
+            if item["overLimit"]:
+                over_limit_count += 1
+                if len(over_limit_warnings) < 100:
+                    over_limit_warnings.append(f"{item['setName']} exceeds the target duration")
+        result = {"outputs": outputs, "outputCount": output_count, "outputsTruncated": output_count > len(outputs), "errors": errors, "errorCount": error_count, "errorsTruncated": error_count > len(errors), "runFolder": str(run_root), "settings": {k: request[k] for k in ("source", "destination", "workflow", "target", "quality")}, "planSummary": request["planSummary"], "warnings": over_limit_warnings, "warningCount": over_limit_count, "warningsTruncated": over_limit_count > len(over_limit_warnings)}
         state.update({"status": status, "finishedAt": datetime.now().astimezone().isoformat(), "result": result, "operation": status.title()})
+        state["progress"].update({"stage": status, "etaSeconds": 0})
         with db() as conn:
             conn.execute("INSERT INTO runs(id,started_at,finished_at,status,settings,result) VALUES(?,?,?,?,?,?)", (job_id, started, state["finishedAt"], status, json.dumps(result["settings"]), json.dumps(result)))
     except Exception as exc:
         state.update({"status": "failed", "error": str(exc), "finishedAt": datetime.now().astimezone().isoformat(), "operation": "Run failed"})
         with db() as conn:
             conn.execute("INSERT OR REPLACE INTO runs(id,started_at,finished_at,status,settings,result) VALUES(?,?,?,?,?,?)", (job_id, started, state["finishedAt"], "failed", json.dumps({k: request.get(k) for k in ("source", "destination", "workflow", "target", "quality")}), json.dumps({"error": str(exc), "outputs": outputs, "errors": errors})))
+    finally:
+        state["progress"]["elapsedSeconds"] = round(time.monotonic() - run_started, 1)
 
 
 @app.get("/api/health")
@@ -331,7 +528,7 @@ def pick_folder():
                     return {"path": ""}
                 detail = result.stderr.strip() or "macOS could not open the folder picker"
                 raise HTTPException(500, detail)
-            return {"path": result.stdout.strip().rstrip("/")}
+            return {"path": result.stdout.strip().rstrip("/") or "/"}
 
         import tkinter as tk
         from tkinter import filedialog
@@ -354,21 +551,46 @@ async def scan(req: ScanRequest):
     return scanned
 
 
+@app.post("/api/scans")
+def start_scan(req: ScanRequest):
+    for previous_id, previous in list(scan_jobs.items()):
+        if previous.get("status") in {"completed", "failed"}:
+            scan_jobs.pop(previous_id, None)
+    scan_id = str(uuid.uuid4())
+    scan_jobs[scan_id] = {"id": scan_id, "status": "queued", "request": req.model_dump(), "progress": {"stage": "queued", "stageLabel": "Queued", "filesDiscovered": 0, "scannedBytes": 0, "videoCandidates": 0, "filesProbed": 0, "readableVideos": 0, "unreadableVideos": 0, "percent": None, "elapsedSeconds": 0}}
+    pool.submit(scan_worker, scan_id, req.model_dump())
+    return {"id": scan_id, "status": "queued", "progress": scan_jobs[scan_id]["progress"]}
+
+
+@app.get("/api/scans/{scan_id}")
+def get_scan(scan_id: str):
+    state = scan_jobs.get(scan_id)
+    if not state:
+        raise HTTPException(404, "Scan not found")
+    request = state.get("request", {})
+    return {"id": scan_id, "status": state["status"], "source": request.get("source"), "destination": request.get("destination"), "target": request.get("target"), "progress": state.get("progress", {}), "summary": state.get("summary"), "error": state.get("error")}
+
+
 @app.post("/api/jobs")
 def start_job(req: RunRequest):
-    scan_result = scan_folder(req.source, req.destination)
-    current_by_id = {c["id"]: c for c in scan_result["clips"]}
-    scanned_by_id = {c["id"]: c for c in req.files}
-    if set(current_by_id) != set(scanned_by_id): raise HTTPException(409, "The source files changed since the scan. Rescan before starting.")
-    for clip_id, current in current_by_id.items():
-        old = scanned_by_id[clip_id]
-        if current["size"] != old.get("size") or current["modifiedTime"] != old.get("modifiedTime") or abs(current["duration"] - float(old.get("duration", 0))) > .01:
-            raise HTTPException(409, "A source file changed since the scan. Rescan before starting.")
-    if req.plan != plan_sets(scan_result["clips"], req.target): raise HTTPException(409, "The plan changed since the scan. Rescan before starting.")
+    scan_state = scan_jobs.get(req.scanId)
+    if not scan_state or scan_state.get("status") != "completed":
+        raise HTTPException(409, "The scan is not ready. Scan the source folder before starting.")
+    scan_result = scan_state["result"]
+    if str(Path(req.source).expanduser().resolve()) != scan_result["source"] or str(Path(req.destination).expanduser().resolve()) != scan_result["destination"] or req.target != scan_state["request"]["target"]:
+        raise HTTPException(409, "Folder or channel settings changed after the scan. Scan again before starting.")
+    scan_summary = scan_state["summary"]
+    if scan_summary["stats"]["readableVideos"] == 0:
+        raise HTTPException(400, "No readable video files were found in the last scan.")
     job_id = str(uuid.uuid4())
-    request = req.model_dump()
+    request = req.model_dump(exclude={"scanId"})
+    request["scanId"] = req.scanId
+    request["files"] = scan_result["clips"]
+    request["plan"] = scan_result["plans"]
+    request["planSummary"] = scan_state["summary"]["planSummary"]
+    request["expectedSignature"] = scan_result["fileSignature"]
     with job_lock:
-        jobs[job_id] = {"id": job_id, "status": "queued", "operation": "Queued", "progress": {"completed": 0, "copied": 0, "encoded": 0, "failed": 0, "total": len(req.plan)}, "logs": []}
+        jobs[job_id] = {"id": job_id, "status": "queued", "operation": "Queued", "progress": {"stage": "queued", "setsCompleted": 0, "setsTotal": len(scan_result["plans"]), "filesCopied": 0, "filesToCopy": 0, "copyBytes": 0, "copyBytesTotal": 0, "encodeClipsCompleted": 0, "encodeClipsTotal": 0, "failed": 0, "elapsedSeconds": 0, "etaSeconds": None}, "logs": []}
         cancel_flags[job_id] = threading.Event()
     pool.submit(run_worker, job_id, request)
     return jobs[job_id]
@@ -377,7 +599,11 @@ def start_job(req: RunRequest):
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
     if job_id not in jobs: raise HTTPException(404, "Run not found")
-    return jobs[job_id]
+    state = jobs[job_id]
+    response = {**state, "progress": dict(state["progress"])}
+    if state.get("status") in {"queued", "running"} and state.get("startedMonotonic"):
+        response["progress"]["elapsedSeconds"] = round(time.monotonic() - state["startedMonotonic"], 1)
+    return response
 
 
 @app.post("/api/jobs/{job_id}/cancel")

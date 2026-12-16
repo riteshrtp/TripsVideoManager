@@ -31,7 +31,9 @@ Settings and run history are stored in `~/.trips-video-manager/trips.db`.
 - **Compile videos:** encodes a single MP4 per set, retaining source footage unchanged.
 - **Curate + compile:** does both in each set folder.
 
-Main sets target 20 minutes; Backup sets target 9 hours. Planning is independent when both are selected. Files sort by container capture metadata, then a recognizable date in the filename, then filesystem creation time. Each scan reports unreadable files. Every run writes into a new `Trips_Run_<timestamp>_<id>` directory to prevent accidental replacement.
+Main sets target 20 minutes; Backup sets target 9 hours. Planning is independent when both are selected. Files sort by container capture metadata, then filesystem creation time, then a recognizable date in the filename. Scans run in the background and show indexing/probe progress, elapsed time, remaining-time estimates, file counts, and bytes indexed. The completed dashboard shows trip statistics and plan totals; it only lists individual files when the scan finds unreadable or over-limit exceptions. Each run writes into a new `Trips_Run_<timestamp>_<id>` directory to prevent accidental replacement.
+
+During processing, separate progress bars show set completion, copied bytes/files and transfer speed, and encoded clips/media time and output bytes. Elapsed time and estimated remaining time update while the job runs.
 
 Compilation normalizes each clip to a 16:9 canvas using fit and black padding, then joins normalized H.264/AAC segments into an MP4. 1080p uses an 8 Mbps SDR reference bitrate; 4K uses 40 Mbps. These follow [YouTube's current upload encoding recommendations](https://support.google.com/youtube/answer/1722171) for standard frame-rate SDR footage. Higher frame rates and HDR footage can benefit from different settings; this app currently uses SDR-oriented output.
 
