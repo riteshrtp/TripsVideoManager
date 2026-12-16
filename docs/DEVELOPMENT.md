@@ -1,15 +1,21 @@
 # Development notes
 
-## Run services
+## Set up and run services
+
+Start the API in one terminal:
 
 ```sh
 cd backend
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
 
+Start the dashboard in a second terminal:
+
+```sh
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -22,7 +28,7 @@ npm run build
 
 ## Run checks
 
-From the repository root:
+From the repository root, run the backend checks and frontend production build:
 
 ```sh
 backend/.venv/bin/python -m unittest discover -s backend/tests -v
@@ -30,9 +36,9 @@ python3 -m compileall -q backend/app backend/tests
 cd frontend && npm run build
 ```
 
-The core tests cover required folder paths, nested source/destination rejection, shallow destination inspection, duration planning, Archive movement, and the recoverable Trash call. They use temporary directories and mock the operating system Trash operation.
+The backend tests cover required folder paths, nested source/destination rejection, shallow destination inspection, duration planning, Archive movement, recoverable Trash calls, profiles, persistence, and access controls. They use temporary directories and mock the operating system Trash operation. The frontend build runs TypeScript checks before bundling with Vite.
 
-The UI waits for the dashboard bootstrap request to load persisted settings before writing changes back to the API. The bootstrap response also restores the current scan, latest processing job, cleanup state, and host LAN URLs across refreshes and browsers. Vite listens on `0.0.0.0:5173`; its `/api` proxy keeps FastAPI on loopback while forwarding each request's socket IP for the device heartbeat list. The responsive layout collapses to one content column on smaller screens and stacks folder controls on phones.
+The UI waits for the dashboard bootstrap request to load persisted settings before writing changes back to the API. The bootstrap response also restores the current scan, latest processing job, cleanup state, saved profiles, and host LAN URLs across refreshes and browsers. Appearance supports Light and Dark themes, defaults to Light, and is saved with the host settings. CSS custom properties and the Material UI palette keep surfaces, text, controls, status colors, and charts coordinated when the theme changes. Vite listens on `0.0.0.0:5173`; its `/api` proxy keeps FastAPI on loopback while forwarding each request's socket IP for the device heartbeat list. The responsive layout collapses to one content column on smaller screens and stacks folder controls on phones.
 
 ## Data and logs
 
@@ -51,13 +57,11 @@ Keep source footage outside the destination tree. The API rejects equal or neste
 ```text
 backend/app/main.py       FastAPI endpoints, profiles, scan/job recovery, cleanup, and media jobs
 backend/requirements.txt  Python runtime dependencies
-backend/tests/test_core.py Core unit checks for safety, planning, and cleanup
+backend/tests/            Backend unit checks for safety, planning, profiles, and access
 frontend/src/             React dashboard, entry point, and responsive styles
 frontend/package.json     Frontend dependencies and scripts
+docs/                     Architecture, development notes, and product requirements
 README.md                 Setup and user guide
-PRD.md                    Product requirements
-ARCHITECTURE.md           Runtime and data flow
-DEVELOPMENT.md            Developer setup and implementation notes
 start.sh                  Local launcher
 ```
 

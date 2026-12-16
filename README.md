@@ -2,6 +2,8 @@
 
 Local-first browser app for sorting and compiling trip footage. The React dashboard talks to a Python service on the host computer; scanning, copying, FFmpeg encoding, SQLite history, and system metrics all stay there. The dashboard can also be opened from other devices on the same Wi-Fi network.
 
+See [development notes](docs/DEVELOPMENT.md), [architecture](docs/ARCHITECTURE.md), and the [product requirements](docs/PRD.md) for implementation and product details.
+
 ## Requirements
 
 - Python 3.10+
@@ -14,16 +16,24 @@ On macOS, install FFmpeg with `brew install ffmpeg`. On other systems install an
 
 Run `./start.sh`. The script creates the Python virtual environment, installs the API dependencies and frontend packages on first launch, starts the local API and Vite dashboard, and opens `http://127.0.0.1:5173`. Vite prints a **Network** URL, and the dashboard’s Wi-Fi access card shows the host’s LAN URLs; open one on another device connected to the same Wi-Fi. The card also lists other browsers currently viewing the dashboard, with their detected device type and LAN IP. Keep `start.sh` running while you use the dashboard. From another device, enter folder paths that exist on the host computer; the native Browse button is available on the host.
 
-For development in separate terminals:
+For development, start the API in one terminal:
 
 ```sh
-cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-cd frontend && npm install
-cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
-cd frontend && npm run dev
+cd backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Settings and run history are stored in `~/.trips-video-manager/trips.db`.
+Then start the dashboard in a second terminal:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Preferences, including the light or dark appearance, saved trip profiles, and run history are stored in `~/.trips-video-manager/trips.db`. Light appearance is the default. The theme can be changed from the Settings button and follows the dashboard across refreshes and connected devices.
 
 ## Workflows
 
@@ -81,9 +91,10 @@ The app does not upload to YouTube or alter source clips. Scan cancellation take
 │   ├── package.json
 │   ├── package-lock.json
 │   └── vite.config.ts          Vite dev server and local API proxy
-├── start.sh                    Local launcher
+├── docs/
+│   ├── ARCHITECTURE.md         Runtime, data flow, and safety boundaries
+│   ├── DEVELOPMENT.md          Developer workflow and local data notes
+│   └── PRD.md                  Product requirements and acceptance criteria
 ├── README.md                   Setup and user guide
-├── DEVELOPMENT.md              Developer workflow and local data notes
-├── ARCHITECTURE.md             Runtime, data flow, and safety boundaries
-└── PRD.md                      Product requirements and acceptance criteria
+└── start.sh                    Local launcher
 ```

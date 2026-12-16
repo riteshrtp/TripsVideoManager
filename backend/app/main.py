@@ -80,7 +80,7 @@ def init_db() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS scan_state (id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS client_registry (device_id TEXT PRIMARY KEY, name TEXT NOT NULL, blocked INTEGER NOT NULL DEFAULT 0)")
         conn.execute("CREATE TABLE IF NOT EXISTS app_security (id INTEGER PRIMARY KEY CHECK(id=1), pin_hash TEXT NOT NULL)")
-        conn.execute("INSERT OR IGNORE INTO settings(id,value) VALUES(1,?)", (json.dumps({"source": "", "destination": "", "workflow": "curate", "target": "main", "quality": "1080p", "openAfter": False}),))
+        conn.execute("INSERT OR IGNORE INTO settings(id,value) VALUES(1,?)", (json.dumps({"source": "", "destination": "", "workflow": "curate", "target": "main", "quality": "1080p", "openAfter": False, "theme": "light"}),))
 
 
 init_db()
@@ -153,6 +153,7 @@ class SettingsRequest(BaseModel):
     target: Literal["main", "backup", "both"] = "main"
     quality: Literal["4k", "1080p", "original"] = "1080p"
     openAfter: bool = False
+    theme: Literal["light", "dark"] = "light"
 
 
 class ClientHeartbeat(BaseModel):

@@ -15,18 +15,18 @@
   display: inline-flex;
   max-width: 100%;
   padding: 7px 10px;
-  border: 1px solid #e4e6ed;
+  border: 1px solid var(--border);
   border-radius: 9px;
-  background: #fafaff;
-  color: #4f50bc;
+  background: var(--surface-soft);
+  color: var(--accent-strong);
   font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
   overflow-wrap: anywhere;
   text-decoration: none;
 }
 
 .network-address:hover {
-  border-color: #a6a6ec;
-  background: #f5f5ff;
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 @media (max-width: 1120px) {

@@ -3,13 +3,13 @@
 **Status:** Implemented first release; maintained as product specification
 **Product type:** Local-first web application  
 **Audience:** Codex or a developer implementing the application  
-**Date:** 2026-12-16
+**Date:** 2026-12-17
 
 ## 1. Product summary
 
 Trips Video Manager helps organize video footage after a trip. The user chooses a source folder (which may contain nested folders), a destination, a workflow, and one or both YouTube channel targets. The app scans readable video files, orders them by capture time, plans duration-limited sets, and then copies and/or compiles footage according to the selected workflow.
 
-The application is intended to run locally on the user's computer. Its browser interface provides a modern Material UI dashboard; a local Python service performs file scanning, metadata extraction, copying, compilation, and system monitoring. Source footage must remain untouched.
+The application is intended to run locally on the user's computer. Its browser interface provides a modern Material UI dashboard with Light and Dark appearance options; a local Python service performs file scanning, metadata extraction, copying, compilation, and system monitoring. Source footage must remain untouched.
 
 ## 2. Goals
 
@@ -19,6 +19,7 @@ The application is intended to run locally on the user's computer. Its browser i
 - Offer curation, compilation, or both.
 - Let the user preview the plan and monitor a run.
 - Show live CPU, memory, folder-size, and destination-drive information.
+- Provide coordinated Light and Dark dashboard themes, with Light as the default.
 - Keep media processing local unless the user explicitly chooses otherwise in a future version.
 
 ## 3. Non-goals
@@ -143,6 +144,7 @@ The dashboard should use a clean, responsive Material UI design and show:
 - Scan, destination-cleanup, and run state and progress (files scanned, copied, encoded, completed, failed, and bytes moved during cleanup).
 - Current operation and elapsed time.
 - Warnings for low destination space, over-limit individual clips, and unreadable videos.
+- A consistent palette across dashboard panels, forms, status indicators, dialogs, charts, and settings in both themes.
 
 Metrics should refresh periodically (target 1–2 seconds) while the app is open. Folder size scanning can be expensive; calculate asynchronously, show progress or “calculating,” and allow refresh. Destination selection must only inspect immediate children; recursively index destination contents only after the user chooses Archive or Clear. Do not freeze the interface during scans or media jobs.
 
@@ -176,12 +178,13 @@ Persist locally:
 
 - Last-used source and destination paths.
 - Default workflow, channel target, and export quality.
+- Appearance theme: Light or Dark, defaulting to Light.
 - Filename and set naming preferences if exposed.
 - Monitoring refresh interval.
 - Whether to open the output folder after completion.
 - Named trip profiles for folders and workflow choices.
 
-Settings should be editable and have sensible defaults. Do not store credentials because no external service integration is required.
+Settings should be editable and have sensible defaults. The selected appearance is restored across refreshes and browsers connected to the same host, and may be included in saved trip profiles. Existing settings records without a theme use Light. Do not store credentials because no external service integration is required.
 - LAN access may be protected with an optional PIN. Show active browser devices with their detected platform/browser and IP; allow renaming, disconnecting, and reconnecting them.
 
 ### 5.11 Existing destination contents
@@ -261,6 +264,7 @@ A pure hosted web app is not recommended for the first release because browser a
 16. A non-empty destination prompts for Archive, Clear (to system Trash), or Keep before the source scan proceeds.
 17. Archive creates a timestamped child folder and moves all existing destination items into it; cleanup progress reports indexing and movement.
 18. Cleanup is blocked when source and destination paths overlap in either direction; the user starts source scanning explicitly after cleanup.
+19. The user can choose Light or Dark appearance in Settings; Light is the default, the selection persists, and the interface keeps readable contrast and coordinated colors across dashboard and overlay components.
 
 ## 10. Open implementation decisions
 
