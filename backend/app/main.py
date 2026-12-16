@@ -20,10 +20,9 @@ from typing import Any, Literal
 import psutil
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from send2trash import send2trash
 
-APP_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = Path.home() / ".trips-video-manager"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "trips.db"
@@ -86,6 +85,8 @@ class SettingsRequest(BaseModel):
 
 
 def safe_directory(path: str, label: str) -> Path:
+    if not path or not path.strip():
+        raise HTTPException(400, f"{label} folder path is required")
     p = Path(path).expanduser().resolve()
     if not p.exists() or not p.is_dir():
         raise HTTPException(400, f"{label} folder is not available: {p}")
@@ -118,7 +119,6 @@ def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
         with os.scandir(dst) as entries:
             items = sorted([Path(entry.path) for entry in entries], key=lambda p: p.name.casefold())
         sizes: dict[str, int] = {}
-        file_counts: dict[str, int] = {}
         total_bytes = total_files = indexed = 0
         state["status"] = "running"
         state["progress"].update(stage="index", stageLabel="Measuring destination contents", itemsTotal=len(items), itemsDone=0, filesIndexed=0, bytesIndexed=0, bytesTotal=None, percent=None)
@@ -141,7 +141,7 @@ def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
             else:
                 try: item_bytes = item.stat().st_size; item_files = 1
                 except OSError: pass
-            sizes[str(item)] = item_bytes; file_counts[str(item)] = item_files
+            sizes[str(item)] = item_bytes
             total_bytes += item_bytes; total_files += item_files
             state["progress"].update(filesIndexed=indexed, bytesIndexed=total_bytes, bytesTotal=None)
         state["progress"].update(stage="move", stageLabel="Moving destination contents", filesIndexed=total_files, bytesIndexed=total_bytes, bytesTotal=total_bytes, percent=0, itemsDone=0)
@@ -153,7 +153,7 @@ def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
                 archive = dst / f"{base.name}_{suffix}"; suffix += 1
             archive.mkdir()
             archive_path = str(archive)
-        errors = []; moved_bytes = 0; completed = 0
+        errors = []; error_count = 0; moved_bytes = 0; completed = 0
         for item in items:
             state["progress"].update(currentPath=str(item))
             try:
@@ -161,11 +161,12 @@ def cleanup_worker(job_id: str, request: dict[str, Any]) -> None:
                 else: send2trash(str(item))
                 moved_bytes += sizes.get(str(item), 0)
             except Exception as exc:
+                error_count += 1
                 if len(errors) < 100: errors.append({"path": str(item), "message": str(exc)})
             completed += 1
             state["progress"].update(itemsDone=completed, itemsTotal=len(items), bytesMoved=moved_bytes, percent=round(completed / max(len(items), 1) * 100, 1), elapsedSeconds=round(time.monotonic()-started, 1), currentPath=str(item))
-        state["status"] = "partial" if errors else "completed"
-        state["result"] = {"mode": request["mode"], "archivePath": archive_path, "itemsTotal": len(items), "itemsDone": completed, "filesIndexed": total_files, "bytesMoved": moved_bytes, "errorCount": len(errors), "errors": errors}
+        state["status"] = "partial" if error_count else "completed"
+        state["result"] = {"mode": request["mode"], "archivePath": archive_path, "itemsTotal": len(items), "itemsDone": completed, "filesIndexed": total_files, "bytesMoved": moved_bytes, "errorCount": error_count, "errors": errors, "errorsTruncated": error_count > len(errors)}
         state["progress"].update(stage="done", stageLabel="Destination cleanup complete" if not errors else "Cleanup finished with issues", currentPath="", percent=100, elapsedSeconds=round(time.monotonic()-started, 1))
     except Exception as exc:
         state["status"] = "failed"; state["error"] = str(exc)
@@ -225,6 +226,7 @@ def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, An
     if src == dst or src in dst.parents or dst in src.parents:
         raise HTTPException(400, "Source and destination folders must be separate and not nested")
     clips, warnings = [], []
+    unreadable_count = 0
     candidates = []
     signature = []
     totals = 0
@@ -236,7 +238,10 @@ def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, An
             on_progress({"elapsedSeconds": round(time.monotonic() - scan_started, 1), **values})
 
     update(stage="discover", stageLabel="Finding files", currentPath=str(src), filesDiscovered=0, scannedBytes=0, totalBytes=0, videoCandidates=0, filesProbed=0, readableVideos=0, unreadableVideos=0, percent=None)
-    for root, dirs, files in os.walk(src):
+    def walk_error(exc: OSError) -> None:
+        raise exc
+
+    for root, dirs, files in os.walk(src, onerror=walk_error):
         dirs[:] = sorted([d for d in dirs if not (Path(root) / d).is_symlink()], key=str.casefold)
         for name in files:
             path = Path(root) / name
@@ -277,12 +282,14 @@ def scan_folder(source: str, destination: str, on_progress=None) -> dict[str, An
             total_video_bytes += stat.st_size
             clips.append({"id": str(uuid.uuid5(uuid.NAMESPACE_URL, str(path))), "path": str(path), "name": path.name, "relativePath": str(path.relative_to(src)), "size": stat.st_size, "timestamp": ts, "timestampSource": source_name, **meta, "warning": None})
         except Exception as exc:
-            warnings.append({"path": str(path), "name": path.name, "message": str(exc)})
+            unreadable_count += 1
+            if len(warnings) < 100:
+                warnings.append({"path": str(path), "name": path.name, "message": str(exc)})
         probe_elapsed = max(.1, time.monotonic() - probe_started)
         probe_rate = index / probe_elapsed
-        update(stage="probe", stageLabel="Checking video files", currentPath=str(path), filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=index, readableVideos=len(clips), unreadableVideos=len(warnings), percent=round(index * 100 / len(candidates)) if candidates else 100, etaSeconds=round((len(candidates) - index) / probe_rate) if probe_rate else None)
+        update(stage="probe", stageLabel="Checking video files", currentPath=str(path), filesDiscovered=discovered, scannedBytes=totals, totalBytes=totals, videoCandidates=len(candidates), filesProbed=index, readableVideos=len(clips), unreadableVideos=unreadable_count, percent=round(index * 100 / len(candidates)) if candidates else 100, etaSeconds=round((len(candidates) - index) / probe_rate) if probe_rate else None)
     clips.sort(key=lambda c: (c["timestamp"], c["name"].casefold(), c["path"].casefold()))
-    return {"source": str(src), "destination": str(dst), "clips": clips, "warnings": warnings, "sourceSize": totals, "videoSize": total_video_bytes, "fileCount": discovered, "fileSignature": sorted(signature), "freeSpace": shutil.disk_usage(dst).free, "scannedAt": time.time()}
+    return {"source": str(src), "destination": str(dst), "clips": clips, "warnings": warnings, "unreadableCount": unreadable_count, "sourceSize": totals, "videoSize": total_video_bytes, "fileCount": discovered, "fileSignature": sorted(signature), "freeSpace": shutil.disk_usage(dst).free, "scannedAt": time.time()}
 
 
 def plan_sets(files: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
@@ -312,9 +319,8 @@ def summarize_scan(data: dict[str, Any], plans: list[dict[str, Any]], target: st
     total_duration = sum(c["duration"] for c in clips)
     modes = ["main", "backup"] if target == "both" else [target]
     exceptions = []
-    exception_count = 0
+    exception_count = data.get("unreadableCount", len(data["warnings"]))
     for warning in data["warnings"]:
-        exception_count += 1
         if len(exceptions) < 100:
             exceptions.append({"type": "unreadable", **warning})
     for clip in clips:
@@ -335,7 +341,7 @@ def summarize_scan(data: dict[str, Any], plans: list[dict[str, Any]], target: st
         resolution_counts[resolution] = resolution_counts.get(resolution, 0) + 1
     return {
         "source": data["source"], "destination": data["destination"], "scannedAt": data["scannedAt"],
-        "stats": {"fileCount": data["fileCount"], "videoCandidates": len(clips) + len(data["warnings"]), "readableVideos": len(clips), "unreadableVideos": len(data["warnings"]), "sourceBytes": data["sourceSize"], "videoBytes": data["videoSize"], "totalDuration": total_duration, "averageDuration": total_duration / len(clips) if clips else 0, "longestDuration": max((c["duration"] for c in clips), default=0), "averageFps": sum(c["fps"] for c in clips) / len(clips) if clips else 0, "codecCounts": codec_counts, "resolutionCounts": resolution_counts},
+        "stats": {"fileCount": data["fileCount"], "videoCandidates": len(clips) + exception_count, "readableVideos": len(clips), "unreadableVideos": exception_count, "sourceBytes": data["sourceSize"], "videoBytes": data["videoSize"], "totalDuration": total_duration, "averageDuration": total_duration / len(clips) if clips else 0, "longestDuration": max((c["duration"] for c in clips), default=0), "averageFps": sum(c["fps"] for c in clips) / len(clips) if clips else 0, "codecCounts": codec_counts, "resolutionCounts": resolution_counts},
         "freeSpace": data["freeSpace"], "planSummary": plan_summary, "exceptionCount": exception_count, "exceptions": exceptions, "exceptionsTruncated": exception_count > len(exceptions),
     }
 
@@ -345,7 +351,9 @@ def current_video_signature(source: str, on_progress=None) -> list[tuple[str, in
     signature = []
     files_seen = 0
     scan_started = time.monotonic()
-    for root, dirs, files in os.walk(src):
+    def walk_error(exc: OSError) -> None:
+        raise exc
+    for root, dirs, files in os.walk(src, onerror=walk_error):
         dirs[:] = sorted([d for d in dirs if not (Path(root) / d).is_symlink()], key=str.casefold)
         for name in files:
             files_seen += 1
@@ -421,7 +429,11 @@ def ffmpeg_compile(clips: list[dict[str, Any]], output: Path, quality: str, temp
                 for line in process.stdout:
                     if cancelled.is_set():
                         process.terminate()
-                        process.wait()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
                         raise InterruptedError("Cancelled")
                     key, _, value = line.strip().partition("=")
                     if key == "out_time_us":
@@ -471,6 +483,7 @@ def copy_with_progress(clip: dict[str, Any], destination: Path, cancelled: threa
     except Exception:
         try: partial.unlink(missing_ok=True)
         except OSError: pass
+        progress.update({"copyBytes": base_bytes, "copyPercent": round(base_bytes * 100 / max(1, int(progress.get("copyBytesTotal", 0)))), "currentFileBytes": 0})
         raise
 
 
@@ -536,6 +549,7 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
                 if encode_started is None:
                     encode_started = time.monotonic()
                     state["progress"]["encodeStartedMonotonic"] = encode_started
+                output: Path | None = None
                 try:
                     output = unique_path(target / f"{set_plan['setName']}.mp4")
                     temp_dir = target / ".encoding"; temp_dir.mkdir()
@@ -545,7 +559,12 @@ def run_worker(job_id: str, request: dict[str, Any]) -> None:
                 except InterruptedError:
                     break
                 except Exception as exc:
+                    if output is not None:
+                        try: output.unlink(missing_ok=True)
+                        except OSError: pass
                     remember_error({"set": set_plan["setName"], "error": str(exc)}); state["progress"]["failed"] += 1
+                finally:
+                    shutil.rmtree(target / ".encoding", ignore_errors=True)
             state["progress"]["completed"] += 1
             state["progress"]["setsCompleted"] += 1
             state["operation"] = f"Completed {set_plan['channelFolder']} / {set_plan['setName']}"

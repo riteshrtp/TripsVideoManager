@@ -22,7 +22,12 @@ The Vite development server serves the React/TypeScript UI on port 5173 and prox
 - Each output run receives a new unique directory.
 - Output filenames never replace an existing file.
 - A changed source scan is rejected before processing.
+- Inaccessible directories fail the scan with an error instead of being silently omitted; unreadable-video details are capped while total counts remain accurate.
+- Settings are not written until their saved values have loaded, avoiding a first-render race that could replace them with defaults.
+- Failed or cancelled encodes remove temporary segments and incomplete output files.
 
 ## Deliberate first-release limits
 
 The native folder picker depends on a local desktop session; path entry remains available if it is not. The API currently keeps scan, cleanup, and run job state in memory, while completed run history and settings are durable. Cancellation is checked at clip boundaries. A failed compilation is reported as partial without hiding successful copies or other sets. Destination cleanup reports per-item failures and does not automatically start the source scan unless cleanup completes fully.
+
+Core backend checks live in `backend/tests/test_core.py` and run with `python -m unittest discover -s backend/tests -v` from the repository root using the project environment.

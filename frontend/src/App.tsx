@@ -43,6 +43,7 @@ const pct=(n:number)=>`${Math.max(0,Math.min(100,Math.round(n||0)))}%`;
 
 export default function App(){
   const [settings,setSettings]=useState<Settings>(defaults);
+  const [settingsLoaded,setSettingsLoaded]=useState(false);
   const [scan,setScan]=useState<ScanSummary|null>(null);
   const [scanId,setScanId]=useState('');
   const [scanTaskId,setScanTaskId]=useState('');
@@ -59,16 +60,17 @@ export default function App(){
   const [health,setHealth]=useState<any>(null);
   const [sourceSize,setSourceSize]=useState(0);
   const [destinationFree,setDestinationFree]=useState(0);
+  const [pickerBusy,setPickerBusy]=useState<'source'|'destination'|''>('');
   const [destinationReview,setDestinationReview]=useState<any>(null);
   const [cleanupTaskId,setCleanupTaskId]=useState('');
   const [cleanupJob,setCleanupJob]=useState<CleanupJob|null>(null);
   const checkedDestination=useRef('');
 
   const patchSettings=(updates:Partial<Settings>)=>setSettings(old=>({...old,...updates}));
-  const loadSettings=useCallback(async()=>{try{const {data}=await axios.get(`${API}/settings`);setSettings({...defaults,...data})}catch{}},[]);
+  const loadSettings=useCallback(async()=>{try{const {data}=await axios.get(`${API}/settings`);setSettings({...defaults,...data})}catch{}finally{setSettingsLoaded(true)}},[]);
   const loadHistory=useCallback(async()=>{try{const {data}=await axios.get(`${API}/history`);setHistory(data)}catch{}},[]);
   useEffect(()=>{loadSettings();loadHistory();axios.get(`${API}/health`).then(r=>setHealth(r.data)).catch(()=>setHealth({ok:false}))},[loadSettings,loadHistory]);
-  useEffect(()=>{axios.put(`${API}/settings`,settings).catch(()=>{})},[settings]);
+  useEffect(()=>{if(settingsLoaded)axios.put(`${API}/settings`,settings).catch(()=>{})},[settings,settingsLoaded]);
   useEffect(()=>{setScan(null);setScanId('')},[settings.source,settings.destination,settings.target]);
   useEffect(()=>{setSourceSize(0)},[settings.source]);
   useEffect(()=>{let active=true;const refresh=()=>axios.get(`${API}/system`).then(({data})=>{if(!active)return;setMetrics(data);setCpuTrail(old=>[...old.slice(-23),{t:new Date().toLocaleTimeString([],{minute:'2-digit',second:'2-digit'}),cpu:data.cpu}])}).catch(()=>{});refresh();const timer=setInterval(refresh,1500);return()=>{active=false;clearInterval(timer)}},[]);
@@ -102,7 +104,7 @@ export default function App(){
     poll();const timer=setInterval(poll,800);return()=>{active=false;clearInterval(timer)}
   },[job?.id,job?.status,loadHistory,settings.openAfter]);
 
-  const chooseFolder=async(key:'source'|'destination')=>{try{const {data}=await axios.get(`${API}/pick-folder`);if(data.path)patchSettings({[key]:data.path})}catch(error:any){setToast(error.response?.data?.detail||'Use the path field to enter a folder location.')}};
+  const chooseFolder=async(key:'source'|'destination')=>{setPickerBusy(key);try{const {data}=await axios.get(`${API}/pick-folder`,{timeout:125000});if(data.path)patchSettings({[key]:data.path})}catch(error:any){setToast(error.response?.data?.detail||(error.code==='ECONNABORTED'?'The folder picker took too long. Try again or paste the folder path.':'Use the path field to enter a folder location.'))}finally{setPickerBusy('')}};
   const beginCleanup=async(mode:'archive'|'clear')=>{try{const {data}=await axios.post(`${API}/destination/cleanup`,{path:settings.destination,source:settings.source,mode});setCleanupTaskId(data.id);setCleanupJob(data);setDestinationReview(null)}catch(error:any){setToast(error.response?.data?.detail||'Could not prepare the destination.')}};
   const startScan=async()=>{
     setBusy(true);setScan(null);setScanId('');setScanProgress(null);
@@ -150,8 +152,8 @@ export default function App(){
       <Paper className="panel" sx={{p:{xs:2,sm:2.5}}}>
         <Stack direction="row" alignItems="center" spacing={1} sx={{mb:2.2}}><span className="step-num">01</span><Typography className="section-label">Your folders</Typography></Stack>
         <Stack spacing={1.8}>
-          <div><Typography variant="body2" fontWeight={650} sx={{mb:.7}}>Source folder <Typography component="span" variant="caption" color="text.secondary">· Original footage stays untouched</Typography></Typography><div className="path-row"><TextField fullWidth size="small" value={settings.source} onChange={e=>patchSettings({source:e.target.value})} placeholder="Choose or paste a folder path" inputProps={{className:'mono',style:{fontSize:12}}} InputProps={{startAdornment:<InputAdornment position="start"><VideoLibraryRoundedIcon sx={{fontSize:18,color:'#9ca2af'}}/></InputAdornment>}}/><Button variant="outlined" onClick={()=>chooseFolder('source')} startIcon={<FolderOpenRoundedIcon/>} sx={{whiteSpace:'nowrap'}}>Browse</Button></div></div>
-          <div><Typography variant="body2" fontWeight={650} sx={{mb:.7}}>Destination folder <Typography component="span" variant="caption" color="text.secondary">· Where organized outputs will live</Typography></Typography><div className="path-row"><TextField fullWidth size="small" value={settings.destination} onChange={e=>patchSettings({destination:e.target.value})} placeholder="Choose or paste a folder path" inputProps={{className:'mono',style:{fontSize:12}}} InputProps={{startAdornment:<InputAdornment position="start"><StorageRoundedIcon sx={{fontSize:18,color:'#9ca2af'}}/></InputAdornment>}}/><Button variant="outlined" onClick={()=>chooseFolder('destination')} startIcon={<FolderOpenRoundedIcon/>} sx={{whiteSpace:'nowrap'}}>Browse</Button></div></div>
+          <div><Typography variant="body2" fontWeight={650} sx={{mb:.7}}>Source folder <Typography component="span" variant="caption" color="text.secondary">· Original footage stays untouched</Typography></Typography><div className="path-row"><TextField fullWidth size="small" value={settings.source} onChange={e=>patchSettings({source:e.target.value})} placeholder="Choose or paste a folder path" inputProps={{className:'mono',style:{fontSize:12}}} InputProps={{startAdornment:<InputAdornment position="start"><VideoLibraryRoundedIcon sx={{fontSize:18,color:'#9ca2af'}}/></InputAdornment>}}/><Button variant="outlined" disabled={!!pickerBusy} onClick={()=>chooseFolder('source')} startIcon={<FolderOpenRoundedIcon/>} sx={{whiteSpace:'nowrap'}}>{pickerBusy==='source'?'Opening…':'Browse'}</Button></div></div>
+          <div><Typography variant="body2" fontWeight={650} sx={{mb:.7}}>Destination folder <Typography component="span" variant="caption" color="text.secondary">· Where organized outputs will live</Typography></Typography><div className="path-row"><TextField fullWidth size="small" value={settings.destination} onChange={e=>patchSettings({destination:e.target.value})} placeholder="Choose or paste a folder path" inputProps={{className:'mono',style:{fontSize:12}}} InputProps={{startAdornment:<InputAdornment position="start"><StorageRoundedIcon sx={{fontSize:18,color:'#9ca2af'}}/></InputAdornment>}}/><Button variant="outlined" disabled={!!pickerBusy} onClick={()=>chooseFolder('destination')} startIcon={<FolderOpenRoundedIcon/>} sx={{whiteSpace:'nowrap'}}>{pickerBusy==='destination'?'Opening…':'Browse'}</Button></div></div>
         </Stack>
       </Paper>
 
@@ -211,7 +213,8 @@ export default function App(){
       </Paper>}
     </div>
 
-    {cleanupJob&&['queued','running'].includes(cleanupJob.status)&&<Paper className="panel" sx={{mb:2,p:2.2}}><Typography variant="body2" fontWeight={700}>{cleanupJob.progress.stageLabel||'Preparing destination'}</Typography><LinearProgress variant={cleanupJob.progress.percent==null?'indeterminate':'determinate'} value={cleanupJob.progress.percent||0} sx={{height:8,borderRadius:8,my:1}}/><Stack direction="row" spacing={2} flexWrap="wrap" useFlexGap><Typography variant="caption" color="text.secondary">{cleanupJob.progress.itemsDone}/{cleanupJob.progress.itemsTotal} items moved</Typography><Typography variant="caption" color="text.secondary">{cleanupJob.progress.filesIndexed.toLocaleString()} files indexed</Typography><Typography variant="caption" color="text.secondary">{bytes(cleanupJob.progress.stage==='index'?cleanupJob.progress.bytesIndexed:cleanupJob.progress.bytesMoved)} {cleanupJob.progress.stage==='index'?'measured':'moved'} · {elapsed(cleanupJob.progress.elapsedSeconds)} elapsed</Typography></Stack><Typography variant="caption" className="mono" color="text.secondary" sx={{display:'block',mt:.7,overflow:'hidden',whiteSpace:'nowrap',textOverflow:'ellipsis'}} title={cleanupJob.progress.currentPath}>{cleanupJob.progress.currentPath||'Preparing…'}</Typography></Paper>}
+    {cleanupJob&&['queued','running'].includes(cleanupJob.status)&&<Paper className="panel" sx={{mb:2,p:2.2}}><Typography variant="body2" fontWeight={700}>{cleanupJob.progress.stageLabel||'Preparing destination'}</Typography><LinearProgress variant={cleanupJob.progress.percent==null?'indeterminate':'determinate'} value={cleanupJob.progress.percent||0} sx={{height:8,borderRadius:8,my:1}}/><Stack direction="row" spacing={2} flexWrap="wrap" useFlexGap><Typography variant="caption" color="text.secondary">{cleanupJob.progress.itemsDone}/{cleanupJob.progress.itemsTotal} items {cleanupJob.progress.stage==='index'?'queued to move':'moved'}</Typography><Typography variant="caption" color="text.secondary">{cleanupJob.progress.filesIndexed.toLocaleString()} files indexed</Typography><Typography variant="caption" color="text.secondary">{bytes(cleanupJob.progress.stage==='index'?cleanupJob.progress.bytesIndexed:cleanupJob.progress.bytesMoved)} {cleanupJob.progress.stage==='index'?'measured':'moved'} · {elapsed(cleanupJob.progress.elapsedSeconds)} elapsed</Typography></Stack><Typography variant="caption" className="mono" color="text.secondary" sx={{display:'block',mt:.7,overflow:'hidden',whiteSpace:'nowrap',textOverflow:'ellipsis'}} title={cleanupJob.progress.currentPath}>{cleanupJob.progress.currentPath||'Preparing…'}</Typography></Paper>}
+    {cleanupJob&&['partial','failed'].includes(cleanupJob.status)&&<Paper className="panel" sx={{mb:2,p:2.2}}><Alert severity="warning">Destination cleanup {cleanupJob.status}: {cleanupJob.error||`${cleanupJob.result?.errorCount||0} item(s) could not be moved. Review the issues before scanning.`}</Alert>{cleanupJob.result?.errors.map((item,index)=><Typography key={`${item.path}-${index}`} variant="caption" color="text.secondary" display="block" sx={{mt:.7,overflowWrap:'anywhere'}}>{item.path}: {item.message}</Typography>)}</Paper>}
 
     <aside className="responsive-stack">
       <Paper className="panel" sx={{p:2.3}}><Stack direction="row" alignItems="center" justifyContent="space-between"><Typography className="section-label">Your system</Typography><Chip size="small" label="LIVE" sx={{height:20,fontSize:9,bgcolor:'#eef7f3',color:'#31856f',fontWeight:700}}/></Stack>

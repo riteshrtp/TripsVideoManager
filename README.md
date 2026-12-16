@@ -43,6 +43,14 @@ Compilation normalizes each clip to a 16:9 canvas using fit and black padding, t
 
 The FastAPI service exposes interactive docs at `http://127.0.0.1:8000/docs` and health status at `/api/health`. It only binds to loopback by default.
 
+## Self-checks
+
+```sh
+backend/.venv/bin/python -m unittest discover -s backend/tests -v
+python3 -m compileall -q backend/app backend/tests
+cd frontend && npm run build
+```
+
 ## Safety and limitations
 
 The app does not upload to YouTube or alter source clips. Cancellation takes effect between file encodes/copies. Compilation re-encodes every segment and can take substantial time and disk space, particularly at 4K. A codec/decode error is recorded against its set and the run continues where safe. Original quality chooses the largest source dimensions in a set up to 4K and avoids upscaling dimensions beyond the chosen canvas. Interlaced footage is not guaranteed to be perfectly deinterlaced; advanced HDR preservation and resume are outside this first release.
@@ -55,6 +63,8 @@ The app does not upload to YouTube or alter source clips. Cancellation takes eff
 │   ├── app/
 │   │   ├── __init__.py
 │   │   └── main.py             FastAPI API, scan planner, background jobs, FFmpeg, SQLite
+│   ├── tests/
+│   │   └── test_core.py         Folder safety, planning, and cleanup checks
 │   └── requirements.txt        Python dependencies
 ├── frontend/
 │   ├── src/

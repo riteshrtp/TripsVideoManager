@@ -20,6 +20,20 @@ cd frontend
 npm run build
 ```
 
+## Run checks
+
+From the repository root:
+
+```sh
+backend/.venv/bin/python -m unittest discover -s backend/tests -v
+python3 -m compileall -q backend/app backend/tests
+cd frontend && npm run build
+```
+
+The core tests cover required folder paths, nested source/destination rejection, shallow destination inspection, duration planning, Archive movement, and the recoverable Trash call. They use temporary directories and mock the operating system Trash operation.
+
+The UI waits for persisted settings to load before writing defaults back to the API, so a slow initial request cannot overwrite saved choices. Folder-picker buttons show when the native dialog is opening and surface a timeout message if the desktop picker does not respond.
+
 ## Data and logs
 
 The SQLite database is at `~/.trips-video-manager/trips.db`. FFmpeg stderr is included in actionable per-file/set errors. API request validation errors are returned as readable HTTP details.
@@ -37,6 +51,7 @@ Keep source footage outside the destination tree. The API rejects equal or neste
 ```text
 backend/app/main.py       FastAPI endpoints, scan planning, cleanup, and media jobs
 backend/requirements.txt  Python runtime dependencies
+backend/tests/test_core.py Core unit checks for safety, planning, and cleanup
 frontend/src/             React dashboard, entry point, and styles
 frontend/package.json     Frontend dependencies and scripts
 README.md                 Setup and user guide
