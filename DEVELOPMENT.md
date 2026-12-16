@@ -38,7 +38,7 @@ The UI waits for persisted settings to load before writing defaults back to the 
 
 The SQLite database is at `~/.trips-video-manager/trips.db`. FFmpeg stderr is included in actionable per-file/set errors. API request validation errors are returned as readable HTTP details.
 
-Scan, destination-cleanup, and processing jobs use the in-memory thread pool in `backend/app/main.py`; the browser polls their status endpoints. The active scan ID is kept in browser session storage so a page refresh in the same tab reconnects to the running scan. The user can cancel a scan; cancellation is checked during discovery and between video probes. Restarting the API loses active job state, but not persisted settings or completed run history. Destination cleanup uses `send2trash` for the recoverable Clear action. Archive operations stay within the selected destination and use a timestamped `Archived_...` child directory.
+Scan, destination-cleanup, and processing jobs use the in-memory thread pool in `backend/app/main.py`; the browser polls their status endpoints. The active scan ID is kept in browser local storage so refreshing, closing and reopening the tab, or restarting the browser reconnects to the running scan. The API process must remain running; stopping or restarting it loses active job state, but not persisted settings or completed run history. The user can cancel a scan; cancellation is checked during discovery and between video probes. Destination cleanup uses `send2trash` for the recoverable Clear action. Archive operations stay within the selected destination and use a timestamped `Archived_...` child directory.
 
 ## Destination cleanup flow
 

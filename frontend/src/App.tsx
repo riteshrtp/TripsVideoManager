@@ -71,7 +71,7 @@ export default function App(){
   const loadHistory=useCallback(async()=>{try{const {data}=await axios.get(`${API}/history`);setHistory(data)}catch{}},[]);
   useEffect(()=>{loadSettings();loadHistory();axios.get(`${API}/health`).then(r=>setHealth(r.data)).catch(()=>setHealth({ok:false}))},[loadSettings,loadHistory]);
   useEffect(()=>{if(settingsLoaded)axios.put(`${API}/settings`,settings).catch(()=>{})},[settings,settingsLoaded]);
-  useEffect(()=>{if(!settingsLoaded)return;const saved=sessionStorage.getItem('activeScanId');if(saved){setScanTaskId(saved);setBusy(true)}},[settingsLoaded]);
+  useEffect(()=>{if(!settingsLoaded)return;const saved=localStorage.getItem('activeScanId')||sessionStorage.getItem('activeScanId');if(saved){localStorage.setItem('activeScanId',saved);sessionStorage.removeItem('activeScanId');setScanTaskId(saved);setBusy(true)}},[settingsLoaded]);
   useEffect(()=>{setScan(null);setScanId('')},[settings.source,settings.destination,settings.target]);
   useEffect(()=>{setSourceSize(0)},[settings.source]);
   useEffect(()=>{let active=true;const refresh=()=>axios.get(`${API}/system`).then(({data})=>{if(!active)return;setMetrics(data);setCpuTrail(old=>[...old.slice(-23),{t:new Date().toLocaleTimeString([],{minute:'2-digit',second:'2-digit'}),cpu:data.cpu}])}).catch(()=>{});refresh();const timer=setInterval(refresh,1500);return()=>{active=false;clearInterval(timer)}},[]);
@@ -84,11 +84,11 @@ export default function App(){
       if(!active)return;
       setScanProgress(data.progress);
       if(data.status==='completed'){
-        setBusy(false);setScanTaskId('');sessionStorage.removeItem('activeScanId');
+        setBusy(false);setScanTaskId('');localStorage.removeItem('activeScanId');
         if(data.source===settings.source&&data.destination===settings.destination&&data.target===settings.target){setScan(data.summary);setScanId(data.id);setSourceSize(data.summary.stats.sourceBytes);setToast(`${data.summary.stats.readableVideos.toLocaleString()} readable videos found`)}
         else setToast('Folder or channel settings changed during the scan. Scan again to update the plan.')
       }
-      if(data.status==='failed'||data.status==='cancelled'){setBusy(false);setScanTaskId('');sessionStorage.removeItem('activeScanId');if(data.status==='cancelled')setToast('Scan stopped.');else setToast(data.error||'The scan could not be completed.')}
+      if(data.status==='failed'||data.status==='cancelled'){setBusy(false);setScanTaskId('');localStorage.removeItem('activeScanId');if(data.status==='cancelled')setToast('Scan stopped.');else setToast(data.error||'The scan could not be completed.')}
     }).catch((error)=>{if(active){setBusy(false);setScanTaskId('');setToast(error.response?.data?.detail||'The scan connection was lost.')}});
     poll();const timer=setInterval(poll,700);return()=>{active=false;clearInterval(timer)}
   },[scanTaskId,settings.source,settings.destination,settings.target]);
@@ -109,7 +109,7 @@ export default function App(){
   const beginCleanup=async(mode:'archive'|'clear')=>{try{const {data}=await axios.post(`${API}/destination/cleanup`,{path:settings.destination,source:settings.source,mode});setCleanupTaskId(data.id);setCleanupJob(data);setDestinationReview(null)}catch(error:any){setToast(error.response?.data?.detail||'Could not prepare the destination.')}};
   const startScan=async()=>{
     setBusy(true);setScan(null);setScanId('');setScanProgress(null);
-    try{const {data}=await axios.post(`${API}/scans`,{source:settings.source,destination:settings.destination,target:settings.target});sessionStorage.setItem('activeScanId',data.id);setScanTaskId(data.id);setScanProgress(data.progress)}
+    try{const {data}=await axios.post(`${API}/scans`,{source:settings.source,destination:settings.destination,target:settings.target});localStorage.setItem('activeScanId',data.id);setScanTaskId(data.id);setScanProgress(data.progress)}
     catch(error:any){setBusy(false);setToast(error.response?.data?.detail||'Could not start scanning. Check both folder paths.')}
   };
   const cancelScan=async()=>{if(!scanTaskId)return;try{await axios.post(`${API}/scans/${scanTaskId}/cancel`);setToast('Stopping scan…')}catch(error:any){setToast(error.response?.data?.detail||'Could not stop the scan.')}};

@@ -161,14 +161,14 @@ Keep individual file/set previews hidden during normal use. Show only exceptions
 ### 5.9 Progress, errors, and run history
 
 - Long-running scans, copies, and encodes execute as background jobs.
-- Keep the active scan ID in the browser session so a page refresh reconnects to that scan while the local API process is running; provide a visible scan cancellation action.
+- Keep the active scan ID in browser local storage so refreshes, closed tabs, and browser restarts reconnect to the scan while the local API process remains running; provide a visible scan cancellation action.
 - Show stage-level progress and per-file status, including queued, processing, completed, skipped, and failed.
 - Provide a readable activity log and actionable error messages.
 - Support cancellation. Stop safely at a file/clip boundary where possible and preserve completed output with the run marked cancelled/partial.
 - Record run history locally, including settings, source/destination, timestamps, outputs, warnings, and failures.
 - Avoid overwriting existing files. Offer safe behavior: create a unique run subfolder or prompt the user to choose skip/rename/replace. Default to a unique run subfolder.
 - Provide a way to open the output location from a completed run.
-- Resume for processing runs remains a later enhancement unless implementation can guarantee integrity and avoid duplicate/corrupt outputs. Scan reconnection across a page refresh is supported while the local API process remains running.
+- Resume for processing runs remains a later enhancement unless implementation can guarantee integrity and avoid duplicate/corrupt outputs. Scan reconnection across browser sessions is supported while the local API process remains running.
 
 ### 5.10 Settings
 
